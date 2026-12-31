@@ -2,6 +2,11 @@ name: build-apk
 on:
   workflow_dispatch:
   push:
+    branches: ['**']
+    tags: ['v*']
+
+permissions:
+  contents: read
 
 jobs:
   apk:
@@ -18,7 +23,8 @@ jobs:
           git checkout 43db0955de687d43f9473374dc7c5548eaa55359
           git submodule update --init --recursive
           git apply --exclude='.github/*' ../me/smartconnect.patch
-          git clone --depth 1 --branch v0.17.3 https://github.com/hufrea/byedpi app/src/main/cpp/byedpi-bin
+          git clone https://github.com/hufrea/byedpi app/src/main/cpp/byedpi-bin
+          git -C app/src/main/cpp/byedpi-bin checkout ba532298de7b28cfe854aea83d061369d13ca290
 
       - uses: actions/setup-java@v4
         with:
@@ -28,15 +34,72 @@ jobs:
       - name: NDK и CMake
         run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;25.1.8937393" "cmake;3.22.1" > /dev/null
 
+      - name: Версия из тега
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          V="${GITHUB_REF_NAME#v}"
+          if ! [[ "$V" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then echo "Тег должен быть вида v1.2.3"; exit 1; fi
+          IFS=. read -r major minor patch <<< "$V"
+          echo "VERSION_NAME=$V" >> "$GITHUB_ENV"
+          echo "VERSION_CODE=$((10#$major * 10000 + 10#$minor * 100 + 10#$patch))" >> "$GITHUB_ENV"
+
+      - name: Ключ подписи (если задан в секретах)
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+        run: |
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.jks"
+            echo "KEYSTORE_FILE=$RUNNER_TEMP/release.jks" >> "$GITHUB_ENV"
+          else
+            echo "::warning::Секрет KEYSTORE_BASE64 не задан, APK подписан временным отладочным ключом"
+          fi
+
       - name: Сборка
         working-directory: src
-        run: bash ./gradlew assembleDebug --stacktrace
+        env:
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: bash ./gradlew assembleRelease --stacktrace
 
-      - name: Проверка, что ciadpi попал в APK
+      - name: Проверка APK и имена файлов
         working-directory: src
-        run: unzip -l app/build/outputs/apk/debug/*.apk | grep 'lib/arm64-v8a/libciadpi.so'
+        run: |
+          mkdir ../dist
+          for abi in arm64-v8a armeabi-v7a x86 x86_64 universal; do
+            apk="app/build/outputs/apk/release/app-$abi-release.apk"
+            lib=$abi; [ $abi = universal ] && lib=arm64-v8a
+            unzip -l "$apk" | grep -q "lib/$lib/libciadpi.so" || { echo "в $abi нет ciadpi"; exit 1; }
+            cp "$apk" "../dist/Refract-${VERSION_NAME:-dev}-$abi.apk"
+          done
+          cd ../dist && sha256sum *.apk > SHA256SUMS.txt && cat SHA256SUMS.txt
 
       - uses: actions/upload-artifact@v4
         with:
-          name: ByeDPI-Smart-apk
-          path: src/app/build/outputs/apk/debug/*.apk
+          name: Refract-apk
+          path: dist/
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: apk
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: Refract-apk
+          path: dist
+      - name: Черновик релиза
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SIGNED: ${{ secrets.KEYSTORE_BASE64 != '' }}
+        run: |
+          extra=()
+          notes="Что нового: допишите перед публикацией."
+          if [ "$SIGNED" != "true" ]; then
+            extra+=(--prerelease)
+            notes="Тестовая сборка с временным ключом: перед следующим обновлением приложение придётся удалить."
+          fi
+          gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" \
+            --draft --title "Refract $GITHUB_REF_NAME" --notes "$notes" "${extra[@]}"
