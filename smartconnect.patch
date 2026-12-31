@@ -1,46 +1,134 @@
 diff --git a/.github/workflows/build.yml b/.github/workflows/build.yml
 new file mode 100644
-index 0000000..7956db5
+index 0000000..50759ae
 --- /dev/null
 +++ b/.github/workflows/build.yml
-@@ -0,0 +1,18 @@
-+name: build
-+on: [push, workflow_dispatch]
+@@ -0,0 +1,105 @@
++name: build-apk
++on:
++  workflow_dispatch:
++  push:
++    branches: ['**']
++    tags: ['v*']
++
++permissions:
++  contents: read
++
 +jobs:
 +  apk:
 +    runs-on: ubuntu-latest
 +    steps:
 +      - uses: actions/checkout@v4
 +        with:
-+          submodules: recursive
++          path: me
++
++      - name: Исходники и патч
++        run: |
++          git clone https://github.com/dovecoteescapee/ByeDPIAndroid src
++          cd src
++          git checkout 43db0955de687d43f9473374dc7c5548eaa55359
++          git submodule update --init --recursive
++          git apply --exclude='.github/*' ../me/smartconnect.patch
++          git clone https://github.com/hufrea/byedpi app/src/main/cpp/byedpi-bin
++          git -C app/src/main/cpp/byedpi-bin checkout ba532298de7b28cfe854aea83d061369d13ca290
++
 +      - uses: actions/setup-java@v4
 +        with:
 +          distribution: temurin
 +          java-version: 17
-+      - run: bash ./gradlew assembleDebug
++
++      - name: NDK и CMake
++        run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;25.1.8937393" "cmake;3.22.1" > /dev/null
++
++      - name: Версия из тега
++        if: startsWith(github.ref, 'refs/tags/v')
++        run: |
++          V="${GITHUB_REF_NAME#v}"
++          if ! [[ "$V" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then echo "Тег должен быть вида v1.2.3"; exit 1; fi
++          IFS=. read -r major minor patch <<< "$V"
++          echo "VERSION_NAME=$V" >> "$GITHUB_ENV"
++          echo "VERSION_CODE=$((10#$major * 10000 + 10#$minor * 100 + 10#$patch))" >> "$GITHUB_ENV"
++
++      - name: Ключ подписи (если задан в секретах)
++        env:
++          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
++        run: |
++          if [ -n "$KEYSTORE_BASE64" ]; then
++            echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.jks"
++            echo "KEYSTORE_FILE=$RUNNER_TEMP/release.jks" >> "$GITHUB_ENV"
++          else
++            echo "::warning::Секрет KEYSTORE_BASE64 не задан, APK подписан временным отладочным ключом"
++          fi
++
++      - name: Сборка
++        working-directory: src
++        env:
++          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
++          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
++          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
++        run: bash ./gradlew assembleRelease --stacktrace
++
++      - name: Проверка APK и имена файлов
++        working-directory: src
++        run: |
++          mkdir ../dist
++          for abi in arm64-v8a armeabi-v7a x86 x86_64 universal; do
++            apk="app/build/outputs/apk/release/app-$abi-release.apk"
++            lib=$abi; [ $abi = universal ] && lib=arm64-v8a
++            unzip -l "$apk" | grep -q "lib/$lib/libciadpi.so" || { echo "в $abi нет ciadpi"; exit 1; }
++            cp "$apk" "../dist/Refract-${VERSION_NAME:-dev}-$abi.apk"
++          done
++          cd ../dist && sha256sum *.apk > SHA256SUMS.txt && cat SHA256SUMS.txt
++
 +      - uses: actions/upload-artifact@v4
 +        with:
-+          name: apk
-+          path: app/build/outputs/apk/debug/*.apk
++          name: Refract-apk
++          path: dist/
++
++  release:
++    if: startsWith(github.ref, 'refs/tags/v')
++    needs: apk
++    runs-on: ubuntu-latest
++    permissions:
++      contents: write
++    steps:
++      - uses: actions/download-artifact@v4
++        with:
++          name: Refract-apk
++          path: dist
++      - name: Черновик релиза
++        env:
++          GH_TOKEN: ${{ github.token }}
++          SIGNED: ${{ secrets.KEYSTORE_BASE64 != '' }}
++        run: |
++          extra=()
++          notes="Что нового: допишите перед публикацией."
++          if [ "$SIGNED" != "true" ]; then
++            extra+=(--prerelease)
++            notes="Тестовая сборка с временным ключом: перед следующим обновлением приложение придётся удалить."
++          fi
++          gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" \
++            --draft --title "Refract $GITHUB_REF_NAME" --notes "$notes" "${extra[@]}"
 diff --git a/NOTICE.md b/NOTICE.md
 new file mode 100644
-index 0000000..61fdaaa
+index 0000000..c2ffeb2
 --- /dev/null
 +++ b/NOTICE.md
-@@ -0,0 +1,8 @@
+@@ -0,0 +1,9 @@
 +# Refract
 +
 +Изменённая версия [ByeDPIAndroid](https://github.com/dovecoteescapee/ByeDPIAndroid)
-+(GPL-3.0), декабрь 2026. Изменения: автоподбор стратегий и DNS, новый интерфейс,
++(GPL-3.0), декабрь 2026. Изменения: автоподбор стратегий и DNS, режим мобильной сети, обновление правил,
++новый интерфейс,
 +название и значок.
 +
 +Использует: ByeDPI (hufrea/byedpi), hev-socks5-tunnel (heiher), часть стратегий из
 +ByeByeDPI (romanvht/ByeByeDPI, GPL-3.0). Лицензия проекта: GPL-3.0, см. LICENSE.
 diff --git a/app/build.gradle.kts b/app/build.gradle.kts
-index 62d8efb..1e2a5c3 100644
+index 62d8efb..c22ea4f 100644
 --- a/app/build.gradle.kts
 +++ b/app/build.gradle.kts
-@@ -8,11 +8,11 @@ android {
+@@ -8,19 +8,20 @@ android {
      compileSdk = 34
  
      defaultConfig {
@@ -49,27 +137,65 @@ index 62d8efb..1e2a5c3 100644
 +        applicationId = "io.github.nyrehx.refract"
 +        minSdk = 26
          targetSdk = 34
-         versionCode = 10
+-        versionCode = 10
 -        versionName = "1.2.0"
-+        versionName = "2.0.0"
++        // В релизной сборке версия берётся из тега (см. .github/workflows/build.yml)
++        versionCode = System.getenv("VERSION_CODE")?.toIntOrNull() ?: 11
++        versionName = System.getenv("VERSION_NAME")?.takeIf { it.isNotBlank() } ?: "2.1.0"
  
          testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
  
-@@ -22,6 +22,13 @@ android {
-             abiFilters.add("x86")
-             abiFilters.add("x86_64")
-         }
-+
+-        ndk {
+-            abiFilters.add("armeabi-v7a")
+-            abiFilters.add("arm64-v8a")
+-            abiFilters.add("x86")
+-            abiFilters.add("x86_64")
 +        externalNativeBuild {
 +            cmake {
 +                // ciadpi является исполняемым файлом: называем цель явно
 +                targets.addAll(listOf("byedpi", "ciadpi"))
 +            }
-+        }
+         }
      }
  
-     buildFeatures {
-@@ -56,6 +63,13 @@ android {
+@@ -28,8 +29,36 @@ android {
+         buildConfig = true
+     }
+ 
++    // Отдельные APK под архитектуры и один общий
++    splits {
++        abi {
++            isEnable = true
++            reset()
++            include("armeabi-v7a", "arm64-v8a", "x86", "x86_64")
++            isUniversalApk = true
++        }
++    }
++
++    // Постоянный ключ подписи передаётся через переменные окружения и не хранится в репозитории
++    val keystore = System.getenv("KEYSTORE_FILE")?.takeIf { it.isNotBlank() }
++    if (keystore != null) {
++        signingConfigs {
++            create("release") {
++                storeFile = file(keystore)
++                storePassword = System.getenv("KEYSTORE_PASSWORD")
++                keyAlias = System.getenv("KEY_ALIAS")
++                keyPassword = System.getenv("KEY_PASSWORD")
++            }
++        }
++    }
++
++    lint {
++        checkReleaseBuilds = false
++    }
++
+     buildTypes {
+         release {
++            signingConfig = signingConfigs.findByName("release") ?: signingConfigs.getByName("debug")
+             buildConfigField("String", "VERSION_NAME",  "\"${defaultConfig.versionName}\"")
+ 
+             isMinifyEnabled = false
+@@ -56,6 +85,13 @@ android {
          viewBinding = true
      }
  
@@ -83,7 +209,7 @@ index 62d8efb..1e2a5c3 100644
      // https://android.izzysoft.de/articles/named/iod-scan-apkchecks?lang=en#blobs
      dependenciesInfo {
          // Disables dependency metadata when building APKs.
-@@ -74,6 +88,7 @@ dependencies {
+@@ -74,6 +110,7 @@ dependencies {
      implementation("com.google.android.material:material:1.12.0")
      implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.4")
      implementation("androidx.lifecycle:lifecycle-service:2.8.4")
@@ -92,15 +218,14 @@ index 62d8efb..1e2a5c3 100644
      androidTestImplementation("androidx.test.ext:junit:1.2.1")
      androidTestImplementation("androidx.test.espresso:espresso-core:3.6.1")
 diff --git a/app/src/main/AndroidManifest.xml b/app/src/main/AndroidManifest.xml
-index 3dd4840..202ebfe 100644
+index 3dd4840..06341ac 100644
 --- a/app/src/main/AndroidManifest.xml
 +++ b/app/src/main/AndroidManifest.xml
-@@ -6,25 +6,28 @@
+@@ -6,25 +6,27 @@
      <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
      <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
      <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
 +    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
-+    <uses-permission android:name="android.permission.READ_BASIC_PHONE_STATE" />
      <uses-feature android:name="android.software.leanback"
          android:required="false" />
      <uses-feature android:name="android.hardware.touchscreen"
@@ -127,7 +252,7 @@ index 3dd4840..202ebfe 100644
              android:exported="true">
              <intent-filter>
                  <action android:name="android.intent.action.MAIN" />
-@@ -55,6 +58,21 @@
+@@ -55,6 +57,21 @@
                  android:value="vpn" />
          </service>
  
@@ -151,87 +276,114 @@ index 3dd4840..202ebfe 100644
              android:exported="false">
 diff --git a/app/src/main/assets/strategies.json b/app/src/main/assets/strategies.json
 new file mode 100644
-index 0000000..e16aab5
+index 0000000..1ad6661
 --- /dev/null
 +++ b/app/src/main/assets/strategies.json
-@@ -0,0 +1,79 @@
+@@ -0,0 +1,106 @@
 +{
-+  "version": 2,
++  "version": 3,
++  "updated": "2026-12-31",
 +  "engine": "ba53229",
++  "control": {"host": "ya.ru"},
++  "targets": [
++    {"host": "www.youtube.com", "minBytes": 65536, "priority": true},
++    {"host": "i.ytimg.com", "path": "/vi/jNQXAC9IVRw/hqdefault.jpg", "minBytes": 8192, "priority": true},
++    {"host": "youtubei.googleapis.com", "path": "/generate_204", "priority": true},
++    {"host": "yt3.ggpht.com", "priority": true},
++    {"host": "yt3.googleusercontent.com", "priority": true},
++    {"host": "i9.ytimg.com", "priority": true},
++    {"host": "jnn-pa.googleapis.com", "priority": true},
++    {"host": "redirector.googlevideo.com", "path": "/generate_204", "priority": true},
++    {"host": "manifest.googlevideo.com", "priority": true},
++    {"host": "discord.com", "minBytes": 65536},
++    {"host": "rutracker.org", "path": "/forum/index.php", "minBytes": 32768},
++    {"host": "x.com", "minBytes": 16384}
++  ],
 +  "strategies": [
-+    {"id": "split-sni", "args": "-s 1+s", "note": "Простое разрезание внутри SNI: DPI без пересборки TCP"},
-+    {"id": "disorder-1", "args": "-d 1", "note": "Первый сегмент уходит повторно, после второго: DPI без переупорядочивания"},
-+    {"id": "tlsrec-sni", "args": "-r 1+s", "note": "Деление TLS-записи: DPI, который не собирает записи"},
-+    {"id": "disorder-tlsrec", "args": "-d 1 -r 1+s", "note": "Обе техники сразу: DPI, собирающий только TCP или только TLS"},
-+    {"id": "disorder-sni", "args": "-d 1+s", "note": "Disorder на позиции SNI"},
-+    {"id": "multi-split", "args": "-s 1 -d 3+s -s 6+s -d 9+s", "note": "Много мелких сегментов: DPI с ограниченным буфером пересборки"},
-+    {"id": "oob-1", "args": "-o 1", "note": "Байт с флагом URG: DPI учитывает его, а сервер выбрасывает из потока"},
-+    {"id": "disoob-sni", "args": "-q 1+s", "note": "OOB вместе с обратным порядком"},
-+    {"id": "oob-tlsrec-auto", "args": "-o 1 -A t,r,s -d 1+s -r 1+s", "note": "Лёгкий метод, при RST, редиректе или ошибке TLS переход на другой"},
-+    {"id": "fake-ttl", "args": "-f -1 -t 8", "note": "Ложный ClientHello с малым TTL. TTL зависит от числа хопов до DPI"},
-+    {"id": "fake-md5", "args": "-f -1 -S -t 8", "note": "Fake с TCP MD5: сервер отбрасывает пакет даже если тот дошёл"},
-+    {"id": "fake-sni-tlsrec", "args": "-d 1 -f -1 -n www.google.com -r 1+s", "note": "Fake с разрешённым SNI: фильтрация по списку доменов"},
-+    {"id": "auto-ladder", "args": "-d 1 -A t,r,s -s 1+s -r 1+s -A t,r,s -f -1 -t 6 -A t,r,s -o 1", "note": "Лестница из нескольких методов для смешанных фильтров"},
-+    {"id": "aggressive", "args": "-s 1 -q 1+s -d 5+s -f -1 -t 6 -r 1+s -a 1", "note": "Тяжёлая комбинация и ложный UDP-пакет для QUIC и голоса"},
-+    {"id": "bbd-01", "args": "-s3:5:2+sm -f-200 -Qr -a1 -At,r,s,c -d1 -s4+sm -s8+sm -d10:3:4+sm -a1 -At,r,s,c -o2 -f-30 -At,r,s,c -Mh -r6+s -s2:7:2+sm -s16:6:3+sm -f-250 -a1 -At,r,s,c -s3+sm -s6+sm -s7+sm -q30+sm -a1", "note": "Из набора ByeByeDPI (GPL-3.0)"},
-+    {"id": "bbd-02", "args": "-d1 -d3:5:3+s -r1+s -a1", "note": "Из набора ByeByeDPI (GPL-3.0)"},
-+    {"id": "bbd-03", "args": "-q2 -s4 -s3+s -r3+s -s5+s -s6+s -s7+s -s9+s -Mh,d,r -a1 -At,r,s,c -s2+s -r2+s -d4+s -d5+s -s6+s -s7+s -d8+s -a1", "note": "Из набора ByeByeDPI (GPL-3.0)"},
-+    {"id": "bbd-04", "args": "-o1 -a1 -At,r,s,c -s1 -s5+s -s10+s -s15+s -s20+s -r1+s -a1 -At,r,s,c -s1 -s5+s -s10+s -s15+s -s20+s -a1", "note": "Из набора ByeByeDPI (GPL-3.0)"},
-+    {"id": "bbd-05", "args": "-n google.com -Qr -s1+sm -f-204 -a1 -At,r,s,c -d1 -s3+s -s5+s -a1 -At,r,s,c -o2 -f-43 -a1 -At,r,s,c -r6 -Mh -s1+s -s3+sm -a1", "note": "Из набора ByeByeDPI (GPL-3.0)"},
-+    {"id": "bbd-06", "args": "-n google.com -Qr -f-205 -a1 -At,r,s,c -s1:3:2+sm -a1 -At,r,s,c -s5:8:2+sm -a1 -At,r,s,c -d3 -q7 -r6 -Mh -f-43 -a1", "note": "Из набора ByeByeDPI (GPL-3.0)"},
-+    {"id": "bbd-07", "args": "-d1+s -s50+s -a1 -At,r,s,c -f20 -r2+s -a1 -At,r,s,c -d2 -s1+s -s5+s -s10+s -s15+s -s25+s -s35+s -s50+s -s60+s -a1", "note": "Из набора ByeByeDPI (GPL-3.0)"},
-+    {"id": "bbd-08", "args": "-o1 -a1 -At,r,s,c -f-1 -a1 -At,r,s,c -d1+sm -a1 -At,r,s,c -n google.com -Qr -f1 -d1+sm -s2+sm -S -a1", "note": "Из набора ByeByeDPI (GPL-3.0)"},
-+    {"id": "bbd-09", "args": "-d1 -q2 -a1 -At,r,s,c -s5 -o1+s -d3+s -s6+s -d9+s -s12+s -d15+s -s20+s -d25+s -s30+s -d35+s -a1", "note": "Из набора ByeByeDPI (GPL-3.0)"},
-+    {"id": "bbd-10", "args": "-f1+nm -t6 -a1 -At,r,s,c -s1+sm -a1 -At,r,s,c -s5+sm -a1 -At,r,s,c -d3 -q7 -r6 -Mh -a1", "note": "Из набора ByeByeDPI (GPL-3.0)"},
-+    {"id": "bbd-11", "args": "-d1 -s1+s -d3+s -s6+s -d9+s -s12+s -d15+s -s20+s -d25+s -s30+s -d35+s -a1", "note": "Из набора ByeByeDPI (GPL-3.0)"},
-+    {"id": "bbd-12", "args": "-d1 -s1+s -d2+s -s3+s -d6+s -s12+s -d14+s -s20+s -d24+s -s30+s -a1", "note": "Из набора ByeByeDPI (GPL-3.0)"},
-+    {"id": "bbd-13", "args": "-o1 -a1 -At,r,s,c -f-1 -a1 -At,r,s,c -o1 -a1 -At,r,s,c -r1+s -f-1 -t6 -a1", "note": "Из набора ByeByeDPI (GPL-3.0)"},
-+    {"id": "bbd-14", "args": "-d1 -s1+s -s3+s -s6+s -s9+s -s12+s -s15+s -s20+s -s30+s -a1", "note": "Из набора ByeByeDPI (GPL-3.0)"},
-+    {"id": "bbd-15", "args": "-d1 -d3+s -s5+s -d6+s -s7+s -d8+s -s10+s -a1 -t12 -At,r,s,c -r6", "note": "Из набора ByeByeDPI (GPL-3.0)"},
-+    {"id": "bbd-16", "args": "-q1 -f2 -q3+h -n google.com -Qr -r1+s -t15 -a1", "note": "Из набора ByeByeDPI (GPL-3.0)"},
-+    {"id": "bbd-17", "args": "-n google.com -o2 -d2:5:2+h -o50+s -f-4 -r2+s -a1", "note": "Из набора ByeByeDPI (GPL-3.0)"},
-+    {"id": "bbd-18", "args": "-f-1 -Qr -a1 -At,r,s,c -r1+s -d8+s -a1", "note": "Из набора ByeByeDPI (GPL-3.0)"},
-+    {"id": "bbd-19", "args": "-r-1+s -s3:7:2+sm -d16:3:1+sm -o20+sm -f300+s -f-1 -Qr -a1", "note": "Из набора ByeByeDPI (GPL-3.0)"},
-+    {"id": "bbd-20", "args": "-o2 -O4 -a1 -At,r,s,c -s5 -o1+s -r20+s -a1", "note": "Из набора ByeByeDPI (GPL-3.0)"},
-+    {"id": "bbd-21", "args": "-o1 -r-5+se -a1 -At,r,s,c -d1 -n google.com -Qr -f-1 -a1", "note": "Из набора ByeByeDPI (GPL-3.0)"},
-+    {"id": "bbd-22", "args": "-f-1 -a1", "note": "Из набора ByeByeDPI (GPL-3.0)"},
-+    {"id": "bbd-23", "args": "-n google.com -Qr -d2 -o3 -f6 -d11 -f9+hm -t7 -a1", "note": "Из набора ByeByeDPI (GPL-3.0)"},
-+    {"id": "bbd-24", "args": "-r5+s -s25+s -a1 -At,r,s,c -s50 -r5+s -s50+s -a1", "note": "Из набора ByeByeDPI (GPL-3.0)"},
-+    {"id": "bbd-25", "args": "-d1 -d3+s -s6+s -d9+s -s20+s -d25+s -s30+s -a1", "note": "Из набора ByeByeDPI (GPL-3.0)"},
-+    {"id": "bbd-26", "args": "-d9+s -q20+s -s25+s -t5 -a1 -At,r,s,c -r1+s -a1", "note": "Из набора ByeByeDPI (GPL-3.0)"},
-+    {"id": "bbd-27", "args": "-q1+s -o5+s -s14+s -s29+s -s30+s -f-1 -S -a1", "note": "Из набора ByeByeDPI (GPL-3.0)"},
-+    {"id": "bbd-28", "args": "-d1 -s1+s -o2+s -r1+s -e1 -m1 -f-1 -t2 -a1", "note": "Из набора ByeByeDPI (GPL-3.0)"},
-+    {"id": "bbd-29", "args": "-d1 -o2 -a1 -At,r,s,c -o1 -a1 -At,r,s,c -f-1 -r1+s -a1", "note": "Из набора ByeByeDPI (GPL-3.0)"},
-+    {"id": "bbd-30", "args": "-d1 -s4 -d8 -s1+s -d5+s -s10+s -d20+s -a1", "note": "Из набора ByeByeDPI (GPL-3.0)"},
-+    {"id": "bbd-31", "args": "-f-1 -n google.com -Qr -r6 -t4 -a1", "note": "Из набора ByeByeDPI (GPL-3.0)"},
-+    {"id": "bbd-32", "args": "-d5+sm -t4 -a1", "note": "Из набора ByeByeDPI (GPL-3.0)"},
-+    {"id": "bbd-33", "args": "-o1 -a1 -At,r,s,c -q1 -a1 -At,r,s,c -f-1 -r1+s -a1", "note": "Из набора ByeByeDPI (GPL-3.0)"},
-+    {"id": "bbd-34", "args": "-q1 -a1 -At,r,s,c -o1 -a1 -At,r,s,c -f-1 -r1+s -a1", "note": "Из набора ByeByeDPI (GPL-3.0)"},
-+    {"id": "bbd-35", "args": "-s4+s -r9+s -a1", "note": "Из набора ByeByeDPI (GPL-3.0)"},
-+    {"id": "bbd-36", "args": "-o1 -r1+s -s1+s -d3+s -a1", "note": "Из набора ByeByeDPI (GPL-3.0)"},
-+    {"id": "bbd-37", "args": "-q1+s -o5+s -s29+s -f-1 -S -a1", "note": "Из набора ByeByeDPI (GPL-3.0)"},
-+    {"id": "bbd-38", "args": "-n google.com -Qr -m2 -f-1 -a1", "note": "Из набора ByeByeDPI (GPL-3.0)"},
-+    {"id": "bbd-39", "args": "-d1 -s1+s -r1+s -f-1 -t8 -a1", "note": "Из набора ByeByeDPI (GPL-3.0)"},
-+    {"id": "bbd-40", "args": "-o1 -a1 -At,r,s,c -f1+nm -t6 -a1", "note": "Из набора ByeByeDPI (GPL-3.0)"},
-+    {"id": "bbd-41", "args": "-n google.com -Qr -f-1 -r1+s -a1", "note": "Из набора ByeByeDPI (GPL-3.0)"},
-+    {"id": "bbd-42", "args": "-n google.com -Qr -d1 -f-1 -a1", "note": "Из набора ByeByeDPI (GPL-3.0)"},
-+    {"id": "bbd-43", "args": "-s1 -d3+s -a1 -At,r,s,c -r1+s -a1", "note": "Из набора ByeByeDPI (GPL-3.0)"},
-+    {"id": "bbd-44", "args": "-f-1 -t8 -n google.com -a1", "note": "Из набора ByeByeDPI (GPL-3.0)"},
-+    {"id": "bbd-45", "args": "-f64+se -n google.com -t5 -a1", "note": "Из набора ByeByeDPI (GPL-3.0)"},
-+    {"id": "bbd-46", "args": "-o1 -a1 -At,r,s,c -d1 -a1", "note": "Из набора ByeByeDPI (GPL-3.0)"},
-+    {"id": "bbd-47", "args": "-d1+s -r6 -a1", "note": "Из набора ByeByeDPI (GPL-3.0)"},
-+    {"id": "bbd-48", "args": "-r8 -o2 -s7 -q4+s -a1", "note": "Из набора ByeByeDPI (GPL-3.0)"},
-+    {"id": "bbd-49", "args": "-o1 -f-1 -r-5+se -a1", "note": "Из набора ByeByeDPI (GPL-3.0)"},
-+    {"id": "bbd-50", "args": "-o2 -d6+s -q5+hm -a1", "note": "Из набора ByeByeDPI (GPL-3.0)"},
-+    {"id": "bbd-51", "args": "-s5+s -s35+s -m3 -a1", "note": "Из набора ByeByeDPI (GPL-3.0)"},
-+    {"id": "bbd-52", "args": "-f-1+sm -t7 -m2 -a1", "note": "Из набора ByeByeDPI (GPL-3.0)"},
-+    {"id": "bbd-53", "args": "-o1 -r-5+se -a1", "note": "Из набора ByeByeDPI (GPL-3.0)"},
-+    {"id": "bbd-54", "args": "-o1+s -d3+s -a1", "note": "Из набора ByeByeDPI (GPL-3.0)"},
-+    {"id": "bbd-55", "args": "-o1 -s4 -s6 -a1", "note": "Из набора ByeByeDPI (GPL-3.0)"},
-+    {"id": "bbd-56", "args": "-q1 -r25+s -a1", "note": "Из набора ByeByeDPI (GPL-3.0)"},
-+    {"id": "bbd-57", "args": "-d1 -s3+s -a1", "note": "Из набора ByeByeDPI (GPL-3.0)"},
-+    {"id": "bbd-58", "args": "-o3 -d7 -a1", "note": "Из набора ByeByeDPI (GPL-3.0)"},
-+    {"id": "bbd-59", "args": "-d7 -a1", "note": "Из набора ByeByeDPI (GPL-3.0)"}
++    {"id": "mob-split-sni", "args": "-s 1 -d 3+s", "tags": ["mobile"], "priority": 20, "note": "Крошечный первый фрагмент и disorder внутри SNI"},
++    {"id": "mob-split-tlsrec", "args": "-s 1 -r 1+s", "tags": ["mobile"], "priority": 20, "note": "Один байт отдельным сегментом плюс деление TLS-записи"},
++    {"id": "mob-tlsrec-triple", "args": "-r 1+s -s 1 -d 3+s", "tags": ["mobile"], "priority": 10, "note": "TLS-запись, split и disorder вместе"},
++    {"id": "mob-disorder-deep", "args": "-d 1 -s 1+s -r 3+s", "tags": ["mobile"], "priority": 10, "note": "Мелкие фрагменты ClientHello"},
++    {"id": "mob-oob-tlsrec", "args": "-o 1 -r 1+s", "tags": ["mobile"], "priority": 20, "note": "OOB плюс деление TLS-записи"},
++    {"id": "mob-disoob-tlsrec", "args": "-q 1+s -r 1+s", "tags": ["mobile"], "priority": 10, "note": "Disoob плюс деление TLS-записи"},
++    {"id": "mob-oob-disorder", "args": "-o 1 -d 3+s", "tags": ["mobile"], "priority": 10, "note": "OOB в начале и disorder внутри SNI"},
++    {"id": "mob-split-disoob", "args": "-s 1 -q 1+s", "tags": ["mobile"], "priority": 10, "note": "Split и disoob"},
++    {"id": "mob-oob-multi", "args": "-d 1+s -o 2 -r 5+s", "tags": ["mobile"], "priority": 10, "note": "Disorder на SNI, OOB и TLS-запись"},
++    {"id": "mob-fake-ttl5", "args": "-f -1 -t 5 -r 1+s", "tags": ["mobile"], "priority": 10, "note": "Поддельный пакет с малым TTL: у мобильного DPI путь короче"},
++    {"id": "mob-fake-ttl3", "args": "-f -1 -t 3", "tags": ["mobile"], "priority": 10, "note": "Поддельный пакет с TTL 3"},
++    {"id": "split-sni", "args": "-s 1+s", "tags": ["universal"], "priority": 0, "note": "Простое разрезание внутри SNI: DPI без пересборки TCP"},
++    {"id": "disorder-1", "args": "-d 1", "tags": ["universal"], "priority": 0, "note": "Первый сегмент уходит повторно, после второго: DPI без переупорядочивания"},
++    {"id": "tlsrec-sni", "args": "-r 1+s", "tags": ["universal"], "priority": 0, "note": "Деление TLS-записи: DPI, который не собирает записи"},
++    {"id": "disorder-tlsrec", "args": "-d 1 -r 1+s", "tags": ["universal", "mobile"], "priority": 0, "note": "Обе техники сразу: DPI, собирающий только TCP или только TLS"},
++    {"id": "disorder-sni", "args": "-d 1+s", "tags": ["universal"], "priority": 0, "note": "Disorder на позиции SNI"},
++    {"id": "multi-split", "args": "-s 1 -d 3+s -s 6+s -d 9+s", "tags": ["universal", "mobile"], "priority": 0, "note": "Много мелких сегментов: DPI с ограниченным буфером пересборки"},
++    {"id": "oob-1", "args": "-o 1", "tags": ["universal"], "priority": 0, "note": "Байт с флагом URG: DPI учитывает его, а сервер выбрасывает из потока"},
++    {"id": "disoob-sni", "args": "-q 1+s", "tags": ["universal", "mobile"], "priority": 0, "note": "OOB вместе с обратным порядком"},
++    {"id": "oob-tlsrec-auto", "args": "-o 1 -A t,r,s -d 1+s -r 1+s", "tags": ["universal", "mobile"], "priority": 0, "note": "Лёгкий метод, при RST, редиректе или ошибке TLS переход на другой"},
++    {"id": "fake-ttl", "args": "-f -1 -t 8", "tags": ["universal"], "priority": 0, "note": "Ложный ClientHello с малым TTL. TTL зависит от числа хопов до DPI"},
++    {"id": "fake-md5", "args": "-f -1 -S -t 8", "tags": ["universal"], "priority": 0, "note": "Fake с TCP MD5: сервер отбрасывает пакет даже если тот дошёл"},
++    {"id": "fake-sni-tlsrec", "args": "-d 1 -f -1 -n www.google.com -r 1+s", "tags": ["universal"], "priority": 0, "note": "Fake с разрешённым SNI: фильтрация по списку доменов"},
++    {"id": "auto-ladder", "args": "-d 1 -A t,r,s -s 1+s -r 1+s -A t,r,s -f -1 -t 6 -A t,r,s -o 1", "tags": ["universal"], "priority": 0, "note": "Лестница из нескольких методов для смешанных фильтров"},
++    {"id": "aggressive", "args": "-s 1 -q 1+s -d 5+s -f -1 -t 6 -r 1+s -a 1", "tags": ["universal"], "priority": 0, "note": "Тяжёлая комбинация и ложный UDP-пакет для QUIC и голоса"},
++    {"id": "bbd-01", "args": "-s3:5:2+sm -f-200 -Qr -a1 -At,r,s,c -d1 -s4+sm -s8+sm -d10:3:4+sm -a1 -At,r,s,c -o2 -f-30 -At,r,s,c -Mh -r6+s -s2:7:2+sm -s16:6:3+sm -f-250 -a1 -At,r,s,c -s3+sm -s6+sm -s7+sm -q30+sm -a1", "tags": ["wifi"], "priority": 0, "note": "Из набора ByeByeDPI (GPL-3.0)"},
++    {"id": "bbd-02", "args": "-d1 -d3:5:3+s -r1+s -a1", "tags": ["wifi"], "priority": 0, "note": "Из набора ByeByeDPI (GPL-3.0)"},
++    {"id": "bbd-03", "args": "-q2 -s4 -s3+s -r3+s -s5+s -s6+s -s7+s -s9+s -Mh,d,r -a1 -At,r,s,c -s2+s -r2+s -d4+s -d5+s -s6+s -s7+s -d8+s -a1", "tags": ["wifi"], "priority": 0, "note": "Из набора ByeByeDPI (GPL-3.0)"},
++    {"id": "bbd-04", "args": "-o1 -a1 -At,r,s,c -s1 -s5+s -s10+s -s15+s -s20+s -r1+s -a1 -At,r,s,c -s1 -s5+s -s10+s -s15+s -s20+s -a1", "tags": ["wifi"], "priority": 0, "note": "Из набора ByeByeDPI (GPL-3.0)"},
++    {"id": "bbd-05", "args": "-n google.com -Qr -s1+sm -f-204 -a1 -At,r,s,c -d1 -s3+s -s5+s -a1 -At,r,s,c -o2 -f-43 -a1 -At,r,s,c -r6 -Mh -s1+s -s3+sm -a1", "tags": ["wifi"], "priority": 0, "note": "Из набора ByeByeDPI (GPL-3.0)"},
++    {"id": "bbd-06", "args": "-n google.com -Qr -f-205 -a1 -At,r,s,c -s1:3:2+sm -a1 -At,r,s,c -s5:8:2+sm -a1 -At,r,s,c -d3 -q7 -r6 -Mh -f-43 -a1", "tags": ["wifi"], "priority": 0, "note": "Из набора ByeByeDPI (GPL-3.0)"},
++    {"id": "bbd-07", "args": "-d1+s -s50+s -a1 -At,r,s,c -f20 -r2+s -a1 -At,r,s,c -d2 -s1+s -s5+s -s10+s -s15+s -s25+s -s35+s -s50+s -s60+s -a1", "tags": ["wifi"], "priority": 0, "note": "Из набора ByeByeDPI (GPL-3.0)"},
++    {"id": "bbd-08", "args": "-o1 -a1 -At,r,s,c -f-1 -a1 -At,r,s,c -d1+sm -a1 -At,r,s,c -n google.com -Qr -f1 -d1+sm -s2+sm -S -a1", "tags": ["wifi"], "priority": 0, "note": "Из набора ByeByeDPI (GPL-3.0)"},
++    {"id": "bbd-09", "args": "-d1 -q2 -a1 -At,r,s,c -s5 -o1+s -d3+s -s6+s -d9+s -s12+s -d15+s -s20+s -d25+s -s30+s -d35+s -a1", "tags": ["wifi"], "priority": 0, "note": "Из набора ByeByeDPI (GPL-3.0)"},
++    {"id": "bbd-10", "args": "-f1+nm -t6 -a1 -At,r,s,c -s1+sm -a1 -At,r,s,c -s5+sm -a1 -At,r,s,c -d3 -q7 -r6 -Mh -a1", "tags": ["wifi"], "priority": 0, "note": "Из набора ByeByeDPI (GPL-3.0)"},
++    {"id": "bbd-11", "args": "-d1 -s1+s -d3+s -s6+s -d9+s -s12+s -d15+s -s20+s -d25+s -s30+s -d35+s -a1", "tags": ["wifi"], "priority": 0, "note": "Из набора ByeByeDPI (GPL-3.0)"},
++    {"id": "bbd-12", "args": "-d1 -s1+s -d2+s -s3+s -d6+s -s12+s -d14+s -s20+s -d24+s -s30+s -a1", "tags": ["wifi"], "priority": 0, "note": "Из набора ByeByeDPI (GPL-3.0)"},
++    {"id": "bbd-13", "args": "-o1 -a1 -At,r,s,c -f-1 -a1 -At,r,s,c -o1 -a1 -At,r,s,c -r1+s -f-1 -t6 -a1", "tags": ["wifi"], "priority": 0, "note": "Из набора ByeByeDPI (GPL-3.0)"},
++    {"id": "bbd-14", "args": "-d1 -s1+s -s3+s -s6+s -s9+s -s12+s -s15+s -s20+s -s30+s -a1", "tags": ["wifi"], "priority": 0, "note": "Из набора ByeByeDPI (GPL-3.0)"},
++    {"id": "bbd-15", "args": "-d1 -d3+s -s5+s -d6+s -s7+s -d8+s -s10+s -a1 -t12 -At,r,s,c -r6", "tags": ["wifi"], "priority": 0, "note": "Из набора ByeByeDPI (GPL-3.0)"},
++    {"id": "bbd-16", "args": "-q1 -f2 -q3+h -n google.com -Qr -r1+s -t15 -a1", "tags": ["wifi"], "priority": 0, "note": "Из набора ByeByeDPI (GPL-3.0)"},
++    {"id": "bbd-17", "args": "-n google.com -o2 -d2:5:2+h -o50+s -f-4 -r2+s -a1", "tags": ["wifi"], "priority": 0, "note": "Из набора ByeByeDPI (GPL-3.0)"},
++    {"id": "bbd-18", "args": "-f-1 -Qr -a1 -At,r,s,c -r1+s -d8+s -a1", "tags": ["wifi"], "priority": 0, "note": "Из набора ByeByeDPI (GPL-3.0)"},
++    {"id": "bbd-19", "args": "-r-1+s -s3:7:2+sm -d16:3:1+sm -o20+sm -f300+s -f-1 -Qr -a1", "tags": ["wifi"], "priority": 0, "note": "Из набора ByeByeDPI (GPL-3.0)"},
++    {"id": "bbd-20", "args": "-o2 -O4 -a1 -At,r,s,c -s5 -o1+s -r20+s -a1", "tags": ["wifi"], "priority": 0, "note": "Из набора ByeByeDPI (GPL-3.0)"},
++    {"id": "bbd-21", "args": "-o1 -r-5+se -a1 -At,r,s,c -d1 -n google.com -Qr -f-1 -a1", "tags": ["wifi"], "priority": 0, "note": "Из набора ByeByeDPI (GPL-3.0)"},
++    {"id": "bbd-22", "args": "-f-1 -a1", "tags": ["wifi"], "priority": 0, "note": "Из набора ByeByeDPI (GPL-3.0)"},
++    {"id": "bbd-23", "args": "-n google.com -Qr -d2 -o3 -f6 -d11 -f9+hm -t7 -a1", "tags": ["wifi"], "priority": 0, "note": "Из набора ByeByeDPI (GPL-3.0)"},
++    {"id": "bbd-24", "args": "-r5+s -s25+s -a1 -At,r,s,c -s50 -r5+s -s50+s -a1", "tags": ["wifi"], "priority": 0, "note": "Из набора ByeByeDPI (GPL-3.0)"},
++    {"id": "bbd-25", "args": "-d1 -d3+s -s6+s -d9+s -s20+s -d25+s -s30+s -a1", "tags": ["wifi"], "priority": 0, "note": "Из набора ByeByeDPI (GPL-3.0)"},
++    {"id": "bbd-26", "args": "-d9+s -q20+s -s25+s -t5 -a1 -At,r,s,c -r1+s -a1", "tags": ["wifi"], "priority": 0, "note": "Из набора ByeByeDPI (GPL-3.0)"},
++    {"id": "bbd-27", "args": "-q1+s -o5+s -s14+s -s29+s -s30+s -f-1 -S -a1", "tags": ["wifi"], "priority": 0, "note": "Из набора ByeByeDPI (GPL-3.0)"},
++    {"id": "bbd-28", "args": "-d1 -s1+s -o2+s -r1+s -e1 -m1 -f-1 -t2 -a1", "tags": ["wifi"], "priority": 0, "note": "Из набора ByeByeDPI (GPL-3.0)"},
++    {"id": "bbd-29", "args": "-d1 -o2 -a1 -At,r,s,c -o1 -a1 -At,r,s,c -f-1 -r1+s -a1", "tags": ["wifi"], "priority": 0, "note": "Из набора ByeByeDPI (GPL-3.0)"},
++    {"id": "bbd-30", "args": "-d1 -s4 -d8 -s1+s -d5+s -s10+s -d20+s -a1", "tags": ["wifi"], "priority": 0, "note": "Из набора ByeByeDPI (GPL-3.0)"},
++    {"id": "bbd-31", "args": "-f-1 -n google.com -Qr -r6 -t4 -a1", "tags": ["wifi"], "priority": 0, "note": "Из набора ByeByeDPI (GPL-3.0)"},
++    {"id": "bbd-32", "args": "-d5+sm -t4 -a1", "tags": ["wifi"], "priority": 0, "note": "Из набора ByeByeDPI (GPL-3.0)"},
++    {"id": "bbd-33", "args": "-o1 -a1 -At,r,s,c -q1 -a1 -At,r,s,c -f-1 -r1+s -a1", "tags": ["wifi"], "priority": 0, "note": "Из набора ByeByeDPI (GPL-3.0)"},
++    {"id": "bbd-34", "args": "-q1 -a1 -At,r,s,c -o1 -a1 -At,r,s,c -f-1 -r1+s -a1", "tags": ["wifi"], "priority": 0, "note": "Из набора ByeByeDPI (GPL-3.0)"},
++    {"id": "bbd-35", "args": "-s4+s -r9+s -a1", "tags": ["wifi"], "priority": 0, "note": "Из набора ByeByeDPI (GPL-3.0)"},
++    {"id": "bbd-36", "args": "-o1 -r1+s -s1+s -d3+s -a1", "tags": ["wifi"], "priority": 0, "note": "Из набора ByeByeDPI (GPL-3.0)"},
++    {"id": "bbd-37", "args": "-q1+s -o5+s -s29+s -f-1 -S -a1", "tags": ["wifi"], "priority": 0, "note": "Из набора ByeByeDPI (GPL-3.0)"},
++    {"id": "bbd-38", "args": "-n google.com -Qr -m2 -f-1 -a1", "tags": ["wifi"], "priority": 0, "note": "Из набора ByeByeDPI (GPL-3.0)"},
++    {"id": "bbd-39", "args": "-d1 -s1+s -r1+s -f-1 -t8 -a1", "tags": ["wifi"], "priority": 0, "note": "Из набора ByeByeDPI (GPL-3.0)"},
++    {"id": "bbd-40", "args": "-o1 -a1 -At,r,s,c -f1+nm -t6 -a1", "tags": ["wifi"], "priority": 0, "note": "Из набора ByeByeDPI (GPL-3.0)"},
++    {"id": "bbd-41", "args": "-n google.com -Qr -f-1 -r1+s -a1", "tags": ["wifi"], "priority": 0, "note": "Из набора ByeByeDPI (GPL-3.0)"},
++    {"id": "bbd-42", "args": "-n google.com -Qr -d1 -f-1 -a1", "tags": ["wifi"], "priority": 0, "note": "Из набора ByeByeDPI (GPL-3.0)"},
++    {"id": "bbd-43", "args": "-s1 -d3+s -a1 -At,r,s,c -r1+s -a1", "tags": ["wifi"], "priority": 0, "note": "Из набора ByeByeDPI (GPL-3.0)"},
++    {"id": "bbd-44", "args": "-f-1 -t8 -n google.com -a1", "tags": ["wifi"], "priority": 0, "note": "Из набора ByeByeDPI (GPL-3.0)"},
++    {"id": "bbd-45", "args": "-f64+se -n google.com -t5 -a1", "tags": ["wifi"], "priority": 0, "note": "Из набора ByeByeDPI (GPL-3.0)"},
++    {"id": "bbd-46", "args": "-o1 -a1 -At,r,s,c -d1 -a1", "tags": ["wifi"], "priority": 0, "note": "Из набора ByeByeDPI (GPL-3.0)"},
++    {"id": "bbd-47", "args": "-d1+s -r6 -a1", "tags": ["wifi"], "priority": 0, "note": "Из набора ByeByeDPI (GPL-3.0)"},
++    {"id": "bbd-48", "args": "-r8 -o2 -s7 -q4+s -a1", "tags": ["wifi"], "priority": 0, "note": "Из набора ByeByeDPI (GPL-3.0)"},
++    {"id": "bbd-49", "args": "-o1 -f-1 -r-5+se -a1", "tags": ["wifi"], "priority": 0, "note": "Из набора ByeByeDPI (GPL-3.0)"},
++    {"id": "bbd-50", "args": "-o2 -d6+s -q5+hm -a1", "tags": ["wifi"], "priority": 0, "note": "Из набора ByeByeDPI (GPL-3.0)"},
++    {"id": "bbd-51", "args": "-s5+s -s35+s -m3 -a1", "tags": ["wifi"], "priority": 0, "note": "Из набора ByeByeDPI (GPL-3.0)"},
++    {"id": "bbd-52", "args": "-f-1+sm -t7 -m2 -a1", "tags": ["wifi"], "priority": 0, "note": "Из набора ByeByeDPI (GPL-3.0)"},
++    {"id": "bbd-53", "args": "-o1 -r-5+se -a1", "tags": ["wifi"], "priority": 0, "note": "Из набора ByeByeDPI (GPL-3.0)"},
++    {"id": "bbd-54", "args": "-o1+s -d3+s -a1", "tags": ["wifi"], "priority": 0, "note": "Из набора ByeByeDPI (GPL-3.0)"},
++    {"id": "bbd-55", "args": "-o1 -s4 -s6 -a1", "tags": ["wifi"], "priority": 0, "note": "Из набора ByeByeDPI (GPL-3.0)"},
++    {"id": "bbd-56", "args": "-q1 -r25+s -a1", "tags": ["wifi"], "priority": 0, "note": "Из набора ByeByeDPI (GPL-3.0)"},
++    {"id": "bbd-57", "args": "-d1 -s3+s -a1", "tags": ["wifi"], "priority": 0, "note": "Из набора ByeByeDPI (GPL-3.0)"},
++    {"id": "bbd-58", "args": "-o3 -d7 -a1", "tags": ["wifi"], "priority": 0, "note": "Из набора ByeByeDPI (GPL-3.0)"},
++    {"id": "bbd-59", "args": "-d7 -a1", "tags": ["wifi"], "priority": 0, "note": "Из набора ByeByeDPI (GPL-3.0)"}
 +  ]
 +}
 diff --git a/app/src/main/cpp/CMakeLists.txt b/app/src/main/cpp/CMakeLists.txt
@@ -256,7 +408,7 @@ index dee3304..0232eca 100644
 +    PREFIX "lib" SUFFIX ".so"
 +    RUNTIME_OUTPUT_DIRECTORY ${CMAKE_LIBRARY_OUTPUT_DIRECTORY})
 diff --git a/app/src/main/java/io/github/dovecoteescapee/byedpi/activities/MainActivity.kt b/app/src/main/java/io/github/dovecoteescapee/byedpi/activities/MainActivity.kt
-index 45584a6..40a509f 100644
+index 45584a6..96d357c 100644
 --- a/app/src/main/java/io/github/dovecoteescapee/byedpi/activities/MainActivity.kt
 +++ b/app/src/main/java/io/github/dovecoteescapee/byedpi/activities/MainActivity.kt
 @@ -7,22 +7,36 @@ import android.content.Context
@@ -326,7 +478,7 @@ index 45584a6..40a509f 100644
  
          val intentFilter = IntentFilter().apply {
              addAction(STARTED_BROADCAST)
-@@ -139,72 +165,134 @@ class MainActivity : AppCompatActivity() {
+@@ -139,72 +165,133 @@ class MainActivity : AppCompatActivity() {
              registerReceiver(receiver, intentFilter)
          }
  
@@ -357,11 +509,10 @@ index 45584a6..40a509f 100644
 -            ) != PackageManager.PERMISSION_GRANTED
 -        ) {
 -            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)
-+        // Уведомления и необязательные разрешения (тип мобильной сети) одним запросом
++        // Единственное запрашиваемое разрешение — уведомления
 +        val wanted = buildList {
 +            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
 +                add(Manifest.permission.POST_NOTIFICATIONS)
-+                add(Manifest.permission.READ_BASIC_PHONE_STATE)
 +            }
 +        }.filter {
 +            ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
@@ -503,7 +654,7 @@ index 45584a6..40a509f 100644
      }
  
      private fun start() {
-@@ -226,46 +314,54 @@ class MainActivity : AppCompatActivity() {
+@@ -226,46 +313,54 @@ class MainActivity : AppCompatActivity() {
          ServiceManager.stop(this)
      }
  
@@ -729,10 +880,10 @@ index 696f0b5..33bbc48 100644
                  Log.i(TAG, "Stopping VPN")
 diff --git a/app/src/main/java/io/github/dovecoteescapee/byedpi/services/SmartVpnService.kt b/app/src/main/java/io/github/dovecoteescapee/byedpi/services/SmartVpnService.kt
 new file mode 100644
-index 0000000..2804ebb
+index 0000000..3436f22
 --- /dev/null
 +++ b/app/src/main/java/io/github/dovecoteescapee/byedpi/services/SmartVpnService.kt
-@@ -0,0 +1,280 @@
+@@ -0,0 +1,296 @@
 +package io.github.dovecoteescapee.byedpi.services
 +
 +import android.app.PendingIntent
@@ -745,6 +896,7 @@ index 0000000..2804ebb
 +import android.util.Log
 +import androidx.core.content.ContextCompat
 +import androidx.lifecycle.lifecycleScope
++import io.github.dovecoteescapee.byedpi.BuildConfig
 +import io.github.dovecoteescapee.byedpi.R
 +import io.github.dovecoteescapee.byedpi.activities.MainActivity
 +import io.github.dovecoteescapee.byedpi.core.TProxyService
@@ -824,7 +976,10 @@ index 0000000..2804ebb
 +        var forced = force
 +        try {
 +            NetworkMonitor(applicationContext).snapshots().collectLatest { network ->
++                // Переход Wi-Fi ↔ мобильная сеть даёт всплеск событий: ждём, пока уляжется
++                delay(SETTLE_MS)
 +                val engine = SmartEngine(connector)
++                engine.tuning = MobileNetworkTuner.tuning(network)
 +                try {
 +                    connect(engine, network, forced)
 +                    forced = false
@@ -840,9 +995,12 @@ index 0000000..2804ebb
 +            throw e
 +        } catch (e: Exception) {
 +            // В том числе отказ establish() и ошибки запуска бинарника
-+            Log.e(TAG, "Smart connect failed", e)
++            if (BuildConfig.DEBUG) Log.e(TAG, "Smart connect failed", e)
 +            SmartState.log(e.message ?: e.javaClass.simpleName)
-+            SmartState.phase(SmartUiState.Phase.Failed, "Не удалось подключиться")
++            SmartState.phase(
++                SmartUiState.Phase.Failed,
++                if (e is SmartFailure && !e.retry) "Сеть ограничена оператором" else "Не удалось подключиться",
++            )
 +            publish(AppStatus.Halted, FAILED_BROADCAST)
 +            stopSelf()
 +        }
@@ -855,10 +1013,17 @@ index 0000000..2804ebb
 +        SmartState.details { it.copy(network = network.label, localIp = network.localIp) }
 +        val cached = if (force) null else connector.profiles.load(network.id)
 +        if (cached != null) SmartState.log("Сохранённый профиль: ${cached.args.ifEmpty { "без обхода" }}")
-+        engine.apply(cached ?: discoverWithRetry(network))
++        // Параллельно и без ожидания: если GitHub недоступен, работаем на том, что есть
++        val rulesUpdate = lifecycleScope.launch { reportUpdate(connector.updateRules(null, null)) }
++        try {
++            engine.apply(cached ?: discoverWithRetry(network))
++        } finally {
++            rulesUpdate.cancel()
++        }
 +        startTunnel(engine.relayPort)
 +        publish(AppStatus.Running, STARTED_BROADCAST)
 +        connected()
++        reportUpdate(engine.updateRules())
 +
 +        // Кэш применён сразу, а его свежесть проверяем уже при поднятом VPN
 +        if (cached != null) {
@@ -873,6 +1038,7 @@ index 0000000..2804ebb
 +            try {
 +                return connector.discover(network)
 +            } catch (e: SmartFailure) {
++                if (!e.retry) throw e
 +                SmartState.log("${e.message}. Повтор…")
 +                delay(3_000L * (attempt + 1))
 +            }
@@ -891,6 +1057,7 @@ index 0000000..2804ebb
 +                continue
 +            }
 +            engine.restartIfDead()
++            reportUpdate(engine.updateRules()) // внутри ограничено раз в 6 часов
 +            val latency = engine.health()
 +            if (latency != null) SmartState.latency(latency)
 +            failures = if (latency != null) 0 else failures + 1
@@ -929,6 +1096,10 @@ index 0000000..2804ebb
 +        connected()
 +    }
 +
++    private fun reportUpdate(version: Int?) {
++        if (version != null) SmartState.log("Правила обновлены (версия $version)")
++    }
++
 +    private fun connected() =
 +        SmartState.phase(SmartUiState.Phase.Connected, "Маршрут оптимизирован")
 +
@@ -945,18 +1116,13 @@ index 0000000..2804ebb
 +            |  udp: udp
 +            """.trimMargin()
 +        )
-+        val builder = Builder()
++        val builder = MobileNetworkTuner.addresses(Builder())
 +            .setSession(getString(R.string.app_name))
 +            .setConfigureIntent(
 +                PendingIntent.getActivity(
 +                    this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE,
 +                )
 +            )
-+            .addAddress("10.10.10.10", 32)
-+            .addRoute("0.0.0.0", 0)
-+            // IPv6 заворачиваем в туннель, чтобы трафик не уходил мимо обхода
-+            .addAddress("fd00::1", 128)
-+            .addRoute("::", 0)
 +            .addDnsServer(DnsRelay.VIRTUAL_DNS)
 +            .addDisallowedApplication(packageName)
 +        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) builder.setMetered(false)
@@ -1002,6 +1168,7 @@ index 0000000..2804ebb
 +        private const val TAG = "SmartVpnService"
 +        private const val CHANNEL = "ByeDPISmart"
 +        private const val ID = 3
++        private const val SETTLE_MS = 1_500L
 +        private const val CHECK_INTERVAL_MS = 5 * 60_000L
 +        private const val REPROBE_PAUSE_MS = 60 * 60_000L
 +        const val ACTION_NEXT = "io.github.dovecoteescapee.byedpi.NEXT"
@@ -1013,24 +1180,56 @@ index 0000000..2804ebb
 +        }
 +    }
 +}
-diff --git a/app/src/main/java/io/github/dovecoteescapee/byedpi/smart/NetworkMonitor.kt b/app/src/main/java/io/github/dovecoteescapee/byedpi/smart/NetworkMonitor.kt
+diff --git a/app/src/main/java/io/github/dovecoteescapee/byedpi/smart/MobileNetworkTuner.kt b/app/src/main/java/io/github/dovecoteescapee/byedpi/smart/MobileNetworkTuner.kt
 new file mode 100644
-index 0000000..3935625
+index 0000000..1d635c7
 --- /dev/null
-+++ b/app/src/main/java/io/github/dovecoteescapee/byedpi/smart/NetworkMonitor.kt
-@@ -0,0 +1,115 @@
++++ b/app/src/main/java/io/github/dovecoteescapee/byedpi/smart/MobileNetworkTuner.kt
+@@ -0,0 +1,28 @@
 +package io.github.dovecoteescapee.byedpi.smart
 +
-+import android.Manifest
++import android.net.NetworkCapabilities
++import android.net.VpnService
++import io.github.dovecoteescapee.byedpi.smart.core.Transport
++import io.github.dovecoteescapee.byedpi.smart.core.Tuning
++
++/** Определение типа сети и всё, что от него зависит на стороне Android. */
++object MobileNetworkTuner {
++    fun transportOf(caps: NetworkCapabilities): Transport = when {
++        caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> Transport.WIFI
++        caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> Transport.WIFI
++        caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> Transport.CELLULAR
++        else -> Transport.OTHER
++    }
++
++    fun tuning(network: NetworkSnapshot): Tuning = Tuning.of(network.transport)
++
++    /**
++     * Только IPv4. Семейству без адреса и маршрута Android запрещает доступ из приложений
++     * под VPN, поэтому IPv6 не уходит мимо туннеля: приложения сразу переходят на IPv4.
++     * Раньше IPv6 заворачивался в туннель, хотя подбор проверял только IPv4.
++     * `allowFamily(AF_INET6)` вызывать нельзя: он открыл бы обход туннеля по IPv6.
++     */
++    fun addresses(builder: VpnService.Builder): VpnService.Builder = builder
++        .addAddress("10.10.10.10", 32)
++        .addRoute("0.0.0.0", 0)
++}
+diff --git a/app/src/main/java/io/github/dovecoteescapee/byedpi/smart/NetworkMonitor.kt b/app/src/main/java/io/github/dovecoteescapee/byedpi/smart/NetworkMonitor.kt
+new file mode 100644
+index 0000000..05c858d
+--- /dev/null
++++ b/app/src/main/java/io/github/dovecoteescapee/byedpi/smart/NetworkMonitor.kt
+@@ -0,0 +1,122 @@
++package io.github.dovecoteescapee.byedpi.smart
++
 +import android.content.Context
-+import android.content.pm.PackageManager
 +import android.net.ConnectivityManager
 +import android.net.LinkProperties
 +import android.net.Network
 +import android.net.NetworkCapabilities
-+import android.os.Build
 +import android.telephony.SubscriptionManager
 +import android.telephony.TelephonyManager
++import io.github.dovecoteescapee.byedpi.smart.core.Transport
 +import kotlinx.coroutines.channels.awaitClose
 +import kotlinx.coroutines.flow.Flow
 +import kotlinx.coroutines.flow.callbackFlow
@@ -1047,6 +1246,7 @@ index 0000000..3935625
 +    val label: String,
 +    val network: Network,
 +    val dnsServers: List<String>,
++    val transport: Transport,
 +)
 +
 +/**
@@ -1057,8 +1257,17 @@ index 0000000..3935625
 +    private val connectivity = context.getSystemService(ConnectivityManager::class.java)
 +
 +    fun snapshots(): Flow<NetworkSnapshot> = callbackFlow {
++        var current: Network? = null
 +        var caps: NetworkCapabilities? = null
 +        var link: LinkProperties? = null
++
++        // Свойства прежней сети нельзя смешивать с новой
++        fun switchTo(network: Network) {
++            if (network == current) return
++            current = network
++            caps = null
++            link = null
++        }
 +
 +        fun emit(network: Network) {
 +            val c = caps ?: return
@@ -1068,11 +1277,13 @@ index 0000000..3935625
 +        }
 +
 +        fun onCaps(network: Network, c: NetworkCapabilities) {
++            switchTo(network)
 +            caps = c
 +            emit(network)
 +        }
 +
 +        fun onLink(network: Network, l: LinkProperties) {
++            switchTo(network)
 +            link = l
 +            emit(network)
 +        }
@@ -1086,7 +1297,11 @@ index 0000000..3935625
 +        }
 +        connectivity.registerDefaultNetworkCallback(callback)
 +        awaitClose { connectivity.unregisterNetworkCallback(callback) }
-+    }.distinctUntilChanged { a, b -> a.id == b.id && a.network == b.network }.conflate()
++    }.distinctUntilChanged { a, b ->
++        // Мобильная сеть то и дело переподключается (лифт, метро, смена вышки): пока
++        // оператор тот же, туннель не перестраиваем
++        a.id == b.id && (a.transport == Transport.CELLULAR || a.network == b.network)
++    }.conflate()
 +
 +    private fun snapshot(
 +        network: Network,
@@ -1104,11 +1319,12 @@ index 0000000..3935625
 +            caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> mobileKey()
 +            else -> "other:${dns.sorted()}" to "Другая сеть"
 +        }
-+        // Поколение сети не меняет провайдера
-+        val provider = if (key.startsWith("cell:")) key.substringBeforeLast(':') else key
 +        val localIp = link.linkAddresses.map { it.address }
 +            .firstOrNull { it is Inet4Address }?.hostAddress.orEmpty()
-+        return NetworkSnapshot(hash(key), hash(provider), localIp, label, network, dns)
++        return NetworkSnapshot(
++            hash(key), hash(key), localIp, label, network, dns,
++            MobileNetworkTuner.transportOf(caps),
++        )
 +    }
 +
 +    private fun mobileKey(): Pair<String, String> {
@@ -1118,16 +1334,8 @@ index 0000000..3935625
 +            telephony = telephony.createForSubscriptionId(subscription)
 +        }
 +        val operator = telephony.networkOperator // MCC+MNC
-+        val allowed = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-+            context.checkSelfPermission(Manifest.permission.READ_BASIC_PHONE_STATE) ==
-+            PackageManager.PERMISSION_GRANTED
-+        // LTE и 5G объединены, чтобы переключения между ними не рвали соединение
-+        val type = when (if (allowed) telephony.dataNetworkType else 0) {
-+            TelephonyManager.NETWORK_TYPE_UNKNOWN -> "any"
-+            TelephonyManager.NETWORK_TYPE_LTE, TelephonyManager.NETWORK_TYPE_NR -> "4g5g"
-+            else -> "legacy"
-+        }
-+        return "cell:$operator:$type" to "${telephony.networkOperatorName} ($operator)"
++        // Поколение (3G/LTE/5G) не учитываем: переключения между ними не должны рвать туннель
++        return "cell:$operator" to "${telephony.networkOperatorName} ($operator)"
 +    }
 +
 +    private fun hash(value: String): String =
@@ -1136,10 +1344,10 @@ index 0000000..3935625
 +}
 diff --git a/app/src/main/java/io/github/dovecoteescapee/byedpi/smart/SmartConnector.kt b/app/src/main/java/io/github/dovecoteescapee/byedpi/smart/SmartConnector.kt
 new file mode 100644
-index 0000000..f627758
+index 0000000..5c1f077
 --- /dev/null
 +++ b/app/src/main/java/io/github/dovecoteescapee/byedpi/smart/SmartConnector.kt
-@@ -0,0 +1,184 @@
+@@ -0,0 +1,214 @@
 +package io.github.dovecoteescapee.byedpi.smart
 +
 +import android.content.Context
@@ -1152,7 +1360,7 @@ index 0000000..f627758
 +import java.net.InetAddress
 +import java.net.UnknownHostException
 +
-+class SmartFailure(message: String) : IOException(message)
++class SmartFailure(message: String, val retry: Boolean = true) : IOException(message)
 +
 +/** Подбор «DNS + стратегия» для конкретной сети. */
 +class SmartConnector(context: Context) {
@@ -1161,31 +1369,45 @@ index 0000000..f627758
 +    )
 +    val profiles = ProfileStore(context)
 +    private val stats = StrategyStats(context)
-+    private val strategies = StrategyRepository(context)
-+    private val selector = DnsSelector()
++    val rules = StrategyRepository(context)
 +
-+    fun prober(dns: DnsUpstream) = FastAutoProber(launcher, resolve = { host -> resolve(dns, host) })
++    fun prober(dns: DnsUpstream, tuning: Tuning, current: Rules = rules.load()) = FastAutoProber(
++        launcher,
++        resolve = { host -> resolve(dns, host) },
++        targets = current.targets,
++        control = current.control,
++        tuning = tuning,
++    )
++
++    /** Обновление правил через уже работающий обход: напрямую GitHub может не открываться. */
++    suspend fun updateRules(dns: DnsUpstream?, proxyPort: Int?): Int? =
++        if (dns == null || proxyPort == null) rules.update()
++        else rules.update(resolve = { host -> resolve(dns, host) }, dialer = Dialer.socks(proxyPort))
 +
 +    suspend fun discover(network: NetworkSnapshot): Profile {
++        val tuning = MobileNetworkTuner.tuning(network)
 +        val rejected = profiles.rejected(network.id)
++        val current = withContext(Dispatchers.IO) { rules.load() }
 +        val list = withContext(Dispatchers.IO) {
-+            val loaded = strategies.load()
-+            Heuristics.order(
++            val loaded = current.strategies
++            StrategyOrder.sort(
 +                loaded.filterNot { it.args in rejected }.ifEmpty {
 +                    profiles.clearRejected(network.id) // забраковано всё: начинаем заново
 +                    loaded
 +                },
++                network.transport,
 +                stats.load(network.provider),
 +                stats.load(StrategyStats.GLOBAL),
 +            )
 +        }
-+        val (resolver, bootstrap) = chooseResolver(network, list)
++        if (network.transport == Transport.CELLULAR) SmartState.log("Мобильная сеть: бережный режим")
++        val (resolver, bootstrap) = chooseResolver(network, list, tuning)
 +        SmartState.log("DNS: ${resolver.id} (${resolver.ip})")
 +
 +        // Если DoH/DoT открывается только через десинхронизацию, держим вспомогательный ciadpi
 +        val helper = bootstrap?.let { launcher.start(it.argList) }
 +        try {
-+            return probe(network, list, resolver, helper?.port)
++            return probe(network, list, resolver, helper?.port, tuning, current)
 +        } finally {
 +            helper?.close()
 +        }
@@ -1196,12 +1418,14 @@ index 0000000..f627758
 +        list: List<Strategy>,
 +        resolver: Resolver,
 +        dnsProxyPort: Int?,
++        tuning: Tuning,
++        current: Rules,
 +    ): Profile {
 +        val dialer = dnsProxyPort?.let { Dialer.socks(it) } ?: Dialer.Direct
 +        SmartState.details { it.copy(dns = "${resolver.id} (${resolver.ip})") }
 +        val tried = java.util.concurrent.ConcurrentHashMap<String, Boolean>()
-+        val outcome = DnsUpstream(resolver, dialer).use { dns ->
-+            prober(dns).findBest(list) { event ->
++        val outcome = DnsUpstream(resolver, dialer, tuning.dnsTimeoutMs).use { dns ->
++            prober(dns, tuning, current).findBest(list) { event ->
 +                when (event) {
 +                    is ProbeEvent.Baseline -> SmartState.log(
 +                        "Напрямую: ${event.results.count { it.ok }}/${event.results.size}"
@@ -1232,6 +1456,10 @@ index 0000000..f627758
 +            ProbeOutcome.NotNeeded -> ""
 +            ProbeOutcome.NoNetwork -> throw SmartFailure("Нет интернета или нет доступа даже к ya.ru")
 +            ProbeOutcome.NothingWorks -> throw SmartFailure("Ни одна стратегия не сработала")
++            ProbeOutcome.Restricted -> throw SmartFailure(
++                "Похоже, оператор пропускает только «белый список»: обход здесь не поможет",
++                retry = false,
++            )
 +        }
 +        val latency = (outcome as? ProbeOutcome.Found)?.best?.medianTtfbMs ?: 0
 +        val alternatives = (outcome as? ProbeOutcome.Found)
@@ -1246,7 +1474,7 @@ index 0000000..f627758
 +    suspend fun nextAlternative(network: NetworkSnapshot, current: Profile): Profile? {
 +        profiles.reject(network.id, current.args)
 +        withContext(Dispatchers.IO) {
-+            strategies.load().firstOrNull { it.args == current.args }
++            rules.load().strategies.firstOrNull { it.args == current.args }
 +                ?.let { stats.record(network.provider, mapOf(it.id to false)) }
 +        }
 +        val next = current.alternatives.firstOrNull()
@@ -1278,20 +1506,26 @@ index 0000000..f627758
 +    private suspend fun chooseResolver(
 +        network: NetworkSnapshot,
 +        list: List<Strategy>,
++        tuning: Tuning,
 +    ): Pair<Resolver, Strategy?> {
 +        SmartState.log("Проверка DNS…")
-+        val health = selector.diagnose { host -> systemResolve(network, host) }
-+        val system = network.dnsServers
-+            .firstOrNull { runCatching { InetAddress.getByName(it) is Inet4Address }.getOrDefault(false) }
-+        if (health.healthy && system != null) {
-+            return Resolver("system", Resolver.Protocol.UDP, system) to null
++        val selector = DnsSelector()
++        val factory = { r: Resolver, d: Dialer -> DnsUpstream(r, d, tuning.dnsTimeoutMs) }
++        if (!tuning.encryptedDns) {
++            val health = selector.diagnose { host -> systemResolve(network, host) }
++            val system = network.dnsServers.firstOrNull {
++                runCatching { InetAddress.getByName(it) is Inet4Address }.getOrDefault(false)
++            }
++            if (health.healthy && system != null) {
++                return Resolver("system", Resolver.Protocol.UDP, system) to null
++            }
++            SmartState.log(
++                "DNS неисправен: подмена ${health.spoofedDomains}, " +
++                    "нет ответа ${health.failedDomains}, перехват UDP=${health.udpIntercepted}"
++            )
 +        }
-+        SmartState.log(
-+            "DNS неисправен: подмена ${health.spoofedDomains}, " +
-+                "нет ответа ${health.failedDomains}, перехват UDP=${health.udpIntercepted}"
-+        )
 +
-+        val direct = selector.rank()
++        val direct = selector.rank(factory = factory)
 +        direct.firstOrNull { it.resolver.encrypted }?.let { return it.resolver to null }
 +
 +        // Шифрованные не прошли напрямую: пробуем TLS к резолверу через десинхронизацию
@@ -1301,6 +1535,7 @@ index 0000000..f627758
 +                    selector.rank(
 +                        Resolver.PUBLIC.filter { it.encrypted },
 +                        Dialer.socks(proxy.port),
++                        factory,
 +                    )
 +                }
 +            } catch (e: IOException) {
@@ -1308,7 +1543,10 @@ index 0000000..f627758
 +            }
 +            viaProxy.firstOrNull()?.let { return it.resolver to strategy }
 +        }
-+        val plain = direct.firstOrNull() ?: throw SmartFailure("Нет рабочего DNS")
++        // Открытый DNS — крайний случай; нестандартный порт перехватывают реже
++        val plain = direct.firstOrNull { it.resolver.port != 0 }
++            ?: direct.firstOrNull()
++            ?: throw SmartFailure("Нет рабочего DNS")
 +        return plain.resolver to null
 +    }
 +
@@ -1326,10 +1564,10 @@ index 0000000..f627758
 +}
 diff --git a/app/src/main/java/io/github/dovecoteescapee/byedpi/smart/SmartEngine.kt b/app/src/main/java/io/github/dovecoteescapee/byedpi/smart/SmartEngine.kt
 new file mode 100644
-index 0000000..aff088a
+index 0000000..f62ffe4
 --- /dev/null
 +++ b/app/src/main/java/io/github/dovecoteescapee/byedpi/smart/SmartEngine.kt
-@@ -0,0 +1,70 @@
+@@ -0,0 +1,73 @@
 +package io.github.dovecoteescapee.byedpi.smart
 +
 +import io.github.dovecoteescapee.byedpi.smart.core.*
@@ -1346,13 +1584,14 @@ index 0000000..aff088a
 +    private var dns: DnsUpstream? = null
 +    var profile: Profile? = null
 +        private set
++    var tuning: Tuning = Tuning.WIFI
 +
 +    val relayPort: Int get() = checkNotNull(relay).port
 +
 +    suspend fun apply(next: Profile) {
 +        val process = connector.launcher.start(Strategy("active", next.args).argList)
 +        val dialer = if (next.dnsViaProxy) Dialer.socks(process.port) else Dialer.Direct
-+        val upstream = DnsUpstream(next.resolver, dialer)
++        val upstream = DnsUpstream(next.resolver, dialer, tuning.dnsTimeoutMs)
 +
 +        val oldProxy = proxy
 +        val oldDns = dns
@@ -1378,11 +1617,13 @@ index 0000000..aff088a
 +        return try {
 +            val query = DnsCodec.query("ya.ru")
 +            DnsCodec.parse(query, upstream.exchange(query))
-+            connector.prober(upstream).health(process.port)
++            connector.prober(upstream, tuning).health(process.port)
 +        } catch (e: IOException) {
 +            null
 +        }
 +    }
++
++    suspend fun updateRules(): Int? = connector.updateRules(dns, proxy?.takeIf { it.isAlive }?.port)
 +
 +    /** ciadpi упал, а профиль верен: поднимаем заново. */
 +    suspend fun restartIfDead() {
@@ -1455,20 +1696,17 @@ index 0000000..93434e7
 +}
 diff --git a/app/src/main/java/io/github/dovecoteescapee/byedpi/smart/Stores.kt b/app/src/main/java/io/github/dovecoteescapee/byedpi/smart/Stores.kt
 new file mode 100644
-index 0000000..f68c104
+index 0000000..c860d29
 --- /dev/null
 +++ b/app/src/main/java/io/github/dovecoteescapee/byedpi/smart/Stores.kt
-@@ -0,0 +1,139 @@
+@@ -0,0 +1,79 @@
 +package io.github.dovecoteescapee.byedpi.smart
 +
 +import android.content.Context
 +import io.github.dovecoteescapee.byedpi.smart.core.Resolver
-+import io.github.dovecoteescapee.byedpi.smart.core.Strategy
 +import org.json.JSONArray
 +import org.json.JSONException
 +import org.json.JSONObject
-+import java.io.File
-+import java.io.IOException
 +
 +/** [args] пустой: обход не нужен, ciadpi запускается без десинхронизации. */
 +data class Profile(
@@ -1497,6 +1735,7 @@ index 0000000..f68c104
 +                    r.getString("ip"),
 +                    r.getString("tlsName"),
 +                    r.getString("path"),
++                    r.optInt("port"),
 +                ),
 +                json.getBoolean("dnsViaProxy"),
 +                json.getLong("savedAt"),
@@ -1516,7 +1755,7 @@ index 0000000..f68c104
 +        val r = profile.resolver
 +        val resolver = JSONObject()
 +            .put("id", r.id).put("protocol", r.protocol.name).put("ip", r.ip)
-+            .put("tlsName", r.tlsName).put("path", r.path)
++            .put("tlsName", r.tlsName).put("path", r.path).put("port", r.port)
 +        val json = JSONObject()
 +            .put("args", profile.args).put("resolver", resolver)
 +            .put("dnsViaProxy", profile.dnsViaProxy).put("savedAt", profile.savedAt)
@@ -1540,19 +1779,45 @@ index 0000000..f68c104
 +        const val MAX_AGE_MS = 14L * 24 * 60 * 60 * 1000
 +    }
 +}
+diff --git a/app/src/main/java/io/github/dovecoteescapee/byedpi/smart/StrategyRepository.kt b/app/src/main/java/io/github/dovecoteescapee/byedpi/smart/StrategyRepository.kt
+new file mode 100644
+index 0000000..031f56e
+--- /dev/null
++++ b/app/src/main/java/io/github/dovecoteescapee/byedpi/smart/StrategyRepository.kt
+@@ -0,0 +1,103 @@
++package io.github.dovecoteescapee.byedpi.smart
++
++import android.content.Context
++import io.github.dovecoteescapee.byedpi.smart.core.Dialer
++import io.github.dovecoteescapee.byedpi.smart.core.Rules
++import io.github.dovecoteescapee.byedpi.smart.core.RulesFetcher
++import io.github.dovecoteescapee.byedpi.smart.core.RulesParser
++import kotlinx.coroutines.CompletableDeferred
++import kotlinx.coroutines.Dispatchers
++import kotlinx.coroutines.withContext
++import org.json.JSONException
++import java.io.File
++import java.io.IOException
++import java.net.Inet4Address
++import java.net.InetAddress
++import kotlin.concurrent.thread
 +
 +/**
-+ * Стратегии из assets; более новая версия может лежать в filesDir/strategies.json.
-+ * Файл извне не должен менять адрес прослушивания или читать файлы, поэтому
-+ * разрешены только флаги десинхронизации.
++ * Правила из assets (встроенный запас) или более новые из filesDir.
++ * [load] никогда не ходит в сеть; обновление идёт отдельно и не задерживает подключение.
++ * Содержимое правил нигде не пишется в Logcat.
 + */
 +class StrategyRepository(private val context: Context) {
-+    private val downloaded get() = File(context.filesDir, FILE)
++    private val cached get() = File(context.filesDir, FILE)
++    private val prefs = context.getSharedPreferences("rules", Context.MODE_PRIVATE)
 +
-+    fun load(): List<Strategy> {
-+        val bundled = parse(context.assets.open(FILE).bufferedReader().use { it.readText() })
++    fun load(): Rules {
++        val bundled = RulesParser.parse(
++            context.assets.open(FILE).bufferedReader().use { it.readText() }
++        )
 +        val update = try {
-+            downloaded.takeIf { it.exists() }?.let { parse(it.readText()) }
++            cached.takeIf { it.exists() && it.length() <= RulesParser.MAX_BYTES }
++                ?.let { RulesParser.parse(it.readText()) }
 +        } catch (e: IOException) {
 +            null
 +        } catch (e: JSONException) {
@@ -1560,42 +1825,67 @@ index 0000000..f68c104
 +        } catch (e: IllegalArgumentException) {
 +            null
 +        }
-+        return (update?.takeIf { it.first > bundled.first } ?: bundled).second
++        // После обновления приложения встроенные правила могут оказаться новее кэша
++        return update?.takeIf { it.version > bundled.version } ?: bundled
 +    }
 +
-+    /** Для обновления с сервера: скачайте текст по HTTPS и передайте сюда. */
++    /**
++     * Не чаще раза в [PERIOD_MS] после удачной проверки. Возвращает новую версию
++     * или null, если обновляться нечем или зеркала не ответили за отведённое время.
++     * [dialer] позволяет пустить запрос через уже подобранную стратегию.
++     */
++    suspend fun update(
++        resolve: suspend (String) -> List<InetAddress> = ::systemResolve,
++        dialer: Dialer = Dialer.Direct,
++        force: Boolean = false,
++    ): Int? = withContext(Dispatchers.IO) {
++        val now = System.currentTimeMillis()
++        if (!force && now - prefs.getLong(CHECKED, 0) in 0 until PERIOD_MS) return@withContext null
++        val download = RulesFetcher(resolve, dialer).fetch(MIRRORS) ?: return@withContext null
++        prefs.edit().putLong(CHECKED, now).apply()
++        if (download.rules.version <= load().version) return@withContext null
++        try {
++            install(download.text)
++            download.rules.version
++        } catch (e: IOException) {
++            null
++        }
++    }
++
++    /** Проверяет и атомарно сохраняет. */
++    @Synchronized
 +    fun install(json: String) {
-+        parse(json)
++        RulesParser.parse(json)
 +        val temp = File(context.filesDir, "$FILE.tmp")
 +        temp.writeText(json)
-+        if (!temp.renameTo(downloaded)) throw IOException("Не удалось сохранить $FILE")
++        if (!temp.renameTo(cached)) throw IOException("Не удалось сохранить $FILE")
 +    }
 +
-+    private fun parse(text: String): Pair<Int, List<Strategy>> {
-+        val root = JSONObject(text)
-+        val array = root.getJSONArray("strategies")
-+        val list = (0 until array.length()).map { i ->
-+            val item = array.getJSONObject(i)
-+            Strategy(item.getString("id"), item.getString("args"), item.optString("note"))
-+                .also { validate(it) }
-+        }
-+        require(list.isNotEmpty())
-+        return root.getInt("version") to list
-+    }
++    companion object {
++        private const val FILE = "strategies.json"
++        private const val CHECKED = "checkedAt"
++        private const val PERIOD_MS = 6L * 60 * 60 * 1000
 +
-+    private fun validate(strategy: Strategy) {
-+        // Значение бывает слитным с флагом (-s1+s) или отдельным, в том числе отрицательным
-+        strategy.argList.filter { it.startsWith("-") && it.getOrNull(1)?.isDigit() != true }.forEach {
-+            require(it.take(2) in ALLOWED) { "${strategy.id}: флаг $it запрещён" }
-+        }
-+    }
-+
-+    private companion object {
-+        const val FILE = "strategies.json"
-+        val ALLOWED = setOf(
-+            "-s", "-d", "-o", "-q", "-f", "-t", "-r", "-A", "-a", "-S", "-n",
-+            "-O", "-Q", "-e", "-M", "-m", "-K", "-R", "-T", "-L", "-Y",
++        /** Зеркала зашиты в APK: скачанный файл не может увести обновления в другое место. */
++        private val MIRRORS = listOf(
++            "https://raw.githubusercontent.com/nyrehx/Refract/rules/strategies.json",
++            "https://cdn.jsdelivr.net/gh/nyrehx/Refract@rules/strategies.json",
 +        )
++
++        /** Зависший системный DNS не отменить, поэтому он в отдельном потоке. */
++        private suspend fun systemResolve(host: String): List<InetAddress> {
++            val result = CompletableDeferred<List<InetAddress>>()
++            thread(isDaemon = true, name = "rules-dns") {
++                result.complete(
++                    try {
++                        InetAddress.getAllByName(host).filterIsInstance<Inet4Address>()
++                    } catch (e: IOException) {
++                        emptyList()
++                    }
++                )
++            }
++            return result.await()
++        }
 +    }
 +}
 diff --git a/app/src/main/java/io/github/dovecoteescapee/byedpi/smart/StrategyStats.kt b/app/src/main/java/io/github/dovecoteescapee/byedpi/smart/StrategyStats.kt
@@ -1641,10 +1931,10 @@ index 0000000..a055dad
 +}
 diff --git a/app/src/main/java/io/github/dovecoteescapee/byedpi/smart/core/CiadpiProcess.kt b/app/src/main/java/io/github/dovecoteescapee/byedpi/smart/core/CiadpiProcess.kt
 new file mode 100644
-index 0000000..6280637
+index 0000000..5fda43c
 --- /dev/null
 +++ b/app/src/main/java/io/github/dovecoteescapee/byedpi/smart/core/CiadpiProcess.kt
-@@ -0,0 +1,106 @@
+@@ -0,0 +1,107 @@
 +package io.github.dovecoteescapee.byedpi.smart.core
 +
 +import kotlinx.coroutines.Dispatchers
@@ -1697,7 +1987,8 @@ index 0000000..6280637
 +                    val started = spawn(args, port)
 +                    handle = started
 +                    if (!awaitReady(started)) {
-+                        throw IOException("ciadpi не запустился: ${args.joinToString(" ")}")
++                        // Без аргументов: исключения попадают в журналы
++                        throw IOException("ciadpi не запустился")
 +                    }
 +                }
 +                delivered = true
@@ -1709,7 +2000,7 @@ index 0000000..6280637
 +        }
 +
 +        private fun spawn(args: List<String>, port: Int): CiadpiProcess {
-+            val command = listOf(binary.absolutePath, "-i", "127.0.0.1", "-p", "$port") + args
++            val command = listOf(binary.absolutePath, "-i", "127.0.0.1", "-p", "$port", "-X") + args
 +            val process = ProcessBuilder(command).redirectErrorStream(true).start()
 +            // Непрочитанный вывод переполнит pipe и остановит ciadpi
 +            thread(isDaemon = true, name = "ciadpi-log-$port") {
@@ -1753,10 +2044,10 @@ index 0000000..6280637
 +}
 diff --git a/app/src/main/java/io/github/dovecoteescapee/byedpi/smart/core/Dns.kt b/app/src/main/java/io/github/dovecoteescapee/byedpi/smart/core/Dns.kt
 new file mode 100644
-index 0000000..8d65e41
+index 0000000..9c0a2f8
 --- /dev/null
 +++ b/app/src/main/java/io/github/dovecoteescapee/byedpi/smart/core/Dns.kt
-@@ -0,0 +1,236 @@
+@@ -0,0 +1,245 @@
 +package io.github.dovecoteescapee.byedpi.smart.core
 +
 +import kotlinx.coroutines.Dispatchers
@@ -1836,6 +2127,8 @@ index 0000000..8d65e41
 +    val ip: String,
 +    val tlsName: String = "",
 +    val path: String = "/dns-query",
++    /** 0 — стандартный порт протокола. */
++    val port: Int = 0,
 +) {
 +    enum class Protocol { UDP, DOT, DOH }
 +
@@ -1847,6 +2140,9 @@ index 0000000..8d65e41
 +
 +        private fun dot(id: String, ip: String, name: String) =
 +            Resolver("$id-dot", Protocol.DOT, ip, name)
++
++        private fun udpAlt(id: String, ip: String, port: Int) =
++            Resolver("$id-udp$port", Protocol.UDP, ip, port = port)
 +
 +        val PUBLIC: List<Resolver> = listOf(
 +            doh("cloudflare", "1.1.1.1", "cloudflare-dns.com"),
@@ -1863,6 +2159,10 @@ index 0000000..8d65e41
 +            Resolver("google-udp", Protocol.UDP, "8.8.8.8"),
 +            Resolver("quad9-udp", Protocol.UDP, "9.9.9.9"),
 +            Resolver("adguard-udp", Protocol.UDP, "94.140.14.14"),
++            // Нестандартные порты: перехват у операторов обычно настроен только на 53
++            udpAlt("opendns", "208.67.222.222", 5353),
++            udpAlt("opendns", "208.67.222.222", 443),
++            udpAlt("adguard", "94.140.14.14", 5353),
 +        )
 +    }
 +}
@@ -1872,7 +2172,7 @@ index 0000000..8d65e41
 +    val resolver: Resolver,
 +    @Volatile var dialer: Dialer = Dialer.Direct,
 +    private val timeoutMs: Int = 3_000,
-+    private val port: Int = when (resolver.protocol) {
++    private val port: Int = if (resolver.port > 0) resolver.port else when (resolver.protocol) {
 +        Resolver.Protocol.UDP -> 53
 +        Resolver.Protocol.DOT -> 853
 +        Resolver.Protocol.DOH -> 443
@@ -2375,10 +2675,10 @@ index 0000000..d9b99fb
 +}
 diff --git a/app/src/main/java/io/github/dovecoteescapee/byedpi/smart/core/FastAutoProber.kt b/app/src/main/java/io/github/dovecoteescapee/byedpi/smart/core/FastAutoProber.kt
 new file mode 100644
-index 0000000..87c444b
+index 0000000..af21e7c
 --- /dev/null
 +++ b/app/src/main/java/io/github/dovecoteescapee/byedpi/smart/core/FastAutoProber.kt
-@@ -0,0 +1,459 @@
+@@ -0,0 +1,491 @@
 +package io.github.dovecoteescapee.byedpi.smart.core
 +
 +import kotlinx.coroutines.CompletableDeferred
@@ -2392,6 +2692,8 @@ index 0000000..87c444b
 +import kotlinx.coroutines.ensureActive
 +import kotlinx.coroutines.joinAll
 +import kotlinx.coroutines.launch
++import kotlinx.coroutines.sync.Semaphore
++import kotlinx.coroutines.sync.withPermit
 +import kotlinx.coroutines.withContext
 +import java.io.IOException
 +import java.net.ConnectException
@@ -2403,7 +2705,15 @@ index 0000000..87c444b
 +import javax.net.ssl.SSLSocketFactory
 +import kotlin.math.ceil
 +
-+data class Strategy(val id: String, val args: String, val note: String = "") {
++data class Strategy(
++    val id: String,
++    val args: String,
++    val note: String = "",
++    /** "wifi", "mobile", "universal". */
++    val tags: Set<String> = emptySet(),
++    /** Больше — раньше в очереди среди стратегий с тем же тегом. */
++    val priority: Int = 0,
++) {
 +    val argList: List<String> get() = args.trim().split(Regex("\\s+")).filter { it.isNotEmpty() }
 +}
 +
@@ -2481,6 +2791,11 @@ index 0000000..87c444b
 +    /** Не отвечает даже контрольный сайт: проблема не в DPI. */
 +    object NoNetwork : ProbeOutcome
 +    object NothingWorks : ProbeOutcome
++    /**
++     * ya.ru открывается, а посторонние зарубежные сайты нет: похоже на «белые списки»
++     * оператора. Десинхронизацией это не обходится.
++     */
++    object Restricted : ProbeOutcome
 +}
 +
 +/**
@@ -2492,13 +2807,18 @@ index 0000000..87c444b
 +    private val resolve: suspend (String) -> List<InetAddress>,
 +    private val targets: List<Target> = DEFAULT_TARGETS,
 +    private val control: Target = Target("ya.ru"),
-+    private val ports: List<Int> = listOf(1081, 1082, 1083, 1084),
-+    private val baseTimeoutMs: Int = 1_800,
-+    private val readTimeoutMs: Int = 3_000,
-+    private val enoughWinners: Int = 3,
++    private val tuning: Tuning = Tuning.WIFI,
++    private val ports: List<Int> = tuning.ports,
++    private val baseTimeoutMs: Int = tuning.handshakeMinMs,
++    private val readTimeoutMs: Int = tuning.readTimeoutMs,
++    private val enoughWinners: Int = tuning.enoughWinners,
 +    private val findVideoNodes: Boolean = true,
 +    private val tlsFactory: SSLSocketFactory = SSLSocketFactory.getDefault() as SSLSocketFactory,
++    /** Любой из них должен открываться без белых списков. */
++    private val outside: List<Target> = listOf(Target("www.google.com"), Target("www.wikipedia.org")),
 +) {
++    private val maxTimeoutMs = maxOf(tuning.handshakeMaxMs, baseTimeoutMs)
++
 +    /** Растёт на медленной сети, чтобы быстрый отсев не браковал рабочие стратегии. */
 +    @Volatile
 +    private var handshakeTimeoutMs = baseTimeoutMs
@@ -2508,14 +2828,18 @@ index 0000000..87c444b
 +        onEvent: (ProbeEvent) -> Unit = {},
 +    ): ProbeOutcome {
 +        val nodes = if (findVideoNodes) videoNodes(strategies) else emptyList()
-+        val all = targets + nodes
++        // В сотовой сети качаем меньше, но достаточно, чтобы поймать «замирание» после 16 КБ
++        val all = (targets + nodes).map { it.copy(minBytes = minOf(it.minBytes, tuning.maxBytes)) }
 +        val addresses = resolveAll(all + control)
 +
-+        handshakeTimeoutMs = 4_000
-+        val controlResult = probe(control, addresses[control.host], Dialer.Direct)
++        handshakeTimeoutMs = tuning.controlTimeoutMs
++        // Первый пакет после простоя ждёт радиомодуль: этот замер в расчёт не берём
++        if (tuning.warmUp) probe(control, addresses[control.host], Dialer.Direct)
++        var controlResult = probe(control, addresses[control.host], Dialer.Direct)
++        if (!controlResult.ok) controlResult = probe(control, addresses[control.host], Dialer.Direct)
 +        if (!controlResult.ok) return ProbeOutcome.NoNetwork
 +        handshakeTimeoutMs = (controlResult.handshakeMs * 4).toInt()
-+            .coerceIn(baseTimeoutMs, 3_500)
++            .coerceIn(baseTimeoutMs, maxTimeoutMs)
 +
 +        // Несуществующие имена проверять нечем
 +        val baseline = probeAll(all.filter { it.host in addresses }, addresses, Dialer.Direct)
@@ -2533,14 +2857,20 @@ index 0000000..87c444b
 +
 +        // Победителей нет: лучших из частичных проверяем полностью, без досрочного отсева
 +        val partial = tally.scores().filter { it.successRate > 0 }.sortedWith(RANKING).take(5)
-+        if (partial.isEmpty()) return ProbeOutcome.NothingWorks
++        if (partial.isEmpty()) return nothing()
 +        onEvent(ProbeEvent.Verifying(partial.map { it.strategy }))
 +        val checked = partial.mapNotNull { score ->
 +            trial(score.strategy, ports.first(), tested, addresses)
 +                .let { StrategyScore(score.strategy, it) }
 +                .takeIf { it.successRate > 0 }
 +        }
-+        return if (checked.isEmpty()) ProbeOutcome.NothingWorks else found(checked)
++        return if (checked.isEmpty()) nothing() else found(checked)
++    }
++
++    private suspend fun nothing(): ProbeOutcome {
++        if (outside.isEmpty()) return ProbeOutcome.NothingWorks
++        val results = probeAll(outside, resolveAll(outside), Dialer.Direct)
++        return if (results.none { it.ok }) ProbeOutcome.Restricted else ProbeOutcome.NothingWorks
 +    }
 +
 +    /**
@@ -2548,7 +2878,7 @@ index 0000000..87c444b
 +     * закрыт, спрашиваем через первые стратегии списка.
 +     */
 +    private suspend fun videoNodes(strategies: List<Strategy>): List<Target> {
-+        handshakeTimeoutMs = 3_500
++        handshakeTimeoutMs = maxTimeoutMs
 +        val host = "redirector.googlevideo.com"
 +        val ip = resolveAll(listOf(Target(host)))[host] ?: return emptyList()
 +        var cluster = fetchCluster(host, ip, Dialer.Direct)
@@ -2686,8 +3016,9 @@ index 0000000..87c444b
 +            val dialer = Dialer.socks(proxy.port)
 +            coroutineScope {
 +                val channel = Channel<ProbeResult>(tested.size)
++                val slots = Semaphore(tuning.targetParallelism)
 +                val jobs = tested.map { t ->
-+                    launch { channel.send(probe(t, addresses[t.host], dialer)) }
++                    launch { slots.withPermit { channel.send(probe(t, addresses[t.host], dialer)) } }
 +                }
 +                val results = mutableListOf<ProbeResult>()
 +                val failed = HashSet<Target>()
@@ -2712,7 +3043,8 @@ index 0000000..87c444b
 +    /** Фоновая проверка уже работающего прокси. Возвращает отклик в мс или null. */
 +    suspend fun health(socksPort: Int): Long? {
 +        val sample = targets.filter { it.priority }.take(4)
-+        handshakeTimeoutMs = 3_500
++            .map { it.copy(minBytes = minOf(it.minBytes, tuning.maxBytes)) }
++        handshakeTimeoutMs = maxTimeoutMs
 +        val results = probeAll(sample, resolveAll(sample), Dialer.socks(socksPort))
 +        val ok = results.filter { it.ok }.map { it.ttfbMs }.sorted()
 +        return if (ok.size >= results.size - 1) ok[ok.size / 2] else null
@@ -2929,6 +3261,299 @@ index 0000000..3bd5a01
 +    }
 +    tls.startHandshake()
 +    return tls
++}
+diff --git a/app/src/main/java/io/github/dovecoteescapee/byedpi/smart/core/Rules.kt b/app/src/main/java/io/github/dovecoteescapee/byedpi/smart/core/Rules.kt
+new file mode 100644
+index 0000000..5db4889
+--- /dev/null
++++ b/app/src/main/java/io/github/dovecoteescapee/byedpi/smart/core/Rules.kt
+@@ -0,0 +1,99 @@
++package io.github.dovecoteescapee.byedpi.smart.core
++
++import org.json.JSONArray
++import org.json.JSONObject
++
++/** Содержимое strategies.json. */
++data class Rules(
++    val version: Int,
++    val strategies: List<Strategy>,
++    val targets: List<Target>,
++    val control: Target,
++)
++
++/**
++ * Разбор и проверка strategies.json. Файл приходит из сети, поэтому он не должен уметь
++ * ничего, кроме описания приёмов десинхронизации и списка проверочных сайтов.
++ * Любая ошибка — исключение, файл отвергается целиком.
++ */
++object RulesParser {
++    const val MAX_BYTES = 256 * 1024
++    private const val MAX_STRATEGIES = 200
++    private const val MAX_TARGETS = 30
++    private val TAGS = setOf("wifi", "mobile", "universal")
++
++    /** Флаги ciadpi со значением. Значение бывает слитным (-s1+s) или следующим словом. */
++    private val VALUED = "sdoqftrAanOQeMmKRTLg".toSet()
++    /** Флаги без значения: только отдельным словом, иначе -SD включил бы режим демона. */
++    private val BARE = setOf("-S", "-Y")
++    private val VALUE = Regex("[A-Za-z0-9+:,=._\\-]{1,64}")
++    private val HOST = Regex("([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\\.)+[a-z]{2,24}")
++    private val PATH = Regex("/[A-Za-z0-9._~%/?&=\\-]{0,200}")
++
++    fun parse(text: String): Rules {
++        require(text.length <= MAX_BYTES) { "слишком большой файл" }
++        val root = JSONObject(text)
++        val version = root.getInt("version")
++        require(version > 0) { "version" }
++
++        val strategies = root.getJSONArray("strategies").objects(MAX_STRATEGIES).map { item ->
++            val tags = item.optJSONArray("tags")
++                ?.let { a -> (0 until a.length()).map { a.getString(it) }.toSet() }
++                ?: setOf("universal")
++            Strategy(
++                item.getString("id"),
++                item.getString("args"),
++                item.optString("note"),
++                tags.filter { it in TAGS }.toSet(),
++                item.optInt("priority"),
++            ).also(::validate)
++        }
++        require(strategies.isNotEmpty()) { "нет стратегий" }
++        require(strategies.map { it.id }.toSet().size == strategies.size) { "повтор id" }
++
++        // Списка целей может не быть (старый формат): берём встроенный
++        val targets = root.optJSONArray("targets")?.objects(MAX_TARGETS)?.map(::target)
++            ?: FastAutoProber.DEFAULT_TARGETS
++        require(targets.any { it.priority }) { "нет приоритетных целей" }
++        val control = root.optJSONObject("control")?.let(::target) ?: Target("ya.ru")
++        return Rules(version, strategies, targets, control)
++    }
++
++    private fun target(item: JSONObject): Target {
++        val host = item.getString("host")
++        val path = item.optString("path", "/")
++        require(host.length <= 100 && HOST.matches(host)) { "host" }
++        require(PATH.matches(path)) { "path" }
++        val minBytes = item.optInt("minBytes")
++        require(minBytes in 0..262_144) { "minBytes" }
++        return Target(host, path, minBytes, priority = item.optBoolean("priority"))
++    }
++
++    fun validate(strategy: Strategy) {
++        require(strategy.id.length in 1..40) { "id" }
++        require(strategy.args.length <= 500) { "${strategy.id}: слишком длинно" }
++        val tokens = strategy.argList
++        var i = 0
++        while (i < tokens.size) {
++            val token = tokens[i++]
++            if (token in BARE) continue
++            require(token.length >= 2 && token[0] == '-' && token[1] in VALUED) {
++                "${strategy.id}: флаг запрещён"
++            }
++            val value = if (token.length > 2) token.substring(2) else {
++                val next = tokens.getOrNull(i++)
++                // Отдельное значение с дефиса — только отрицательное число (-f -1)
++                require(next != null && (!next.startsWith("-") || next.getOrNull(1)?.isDigit() == true)) {
++                    "${strategy.id}: нет значения"
++                }
++                next
++            }
++            require(VALUE.matches(value)) { "${strategy.id}: значение" }
++        }
++    }
++
++    private fun JSONArray.objects(limit: Int): List<JSONObject> {
++        require(length() <= limit) { "слишком много элементов" }
++        return (0 until length()).map { getJSONObject(it) }
++    }
++}
+diff --git a/app/src/main/java/io/github/dovecoteescapee/byedpi/smart/core/RulesFetcher.kt b/app/src/main/java/io/github/dovecoteescapee/byedpi/smart/core/RulesFetcher.kt
+new file mode 100644
+index 0000000..7e99117
+--- /dev/null
++++ b/app/src/main/java/io/github/dovecoteescapee/byedpi/smart/core/RulesFetcher.kt
+@@ -0,0 +1,95 @@
++package io.github.dovecoteescapee.byedpi.smart.core
++
++import kotlinx.coroutines.CompletableDeferred
++import kotlinx.coroutines.coroutineScope
++import kotlinx.coroutines.async
++import kotlinx.coroutines.awaitAll
++import kotlinx.coroutines.withTimeoutOrNull
++import org.json.JSONException
++import java.io.ByteArrayOutputStream
++import java.io.IOException
++import java.net.InetAddress
++import java.net.InetSocketAddress
++import java.net.Socket
++import java.net.URI
++import javax.net.ssl.SSLSocketFactory
++import kotlin.concurrent.thread
++
++/**
++ * Скачивание правил с нескольких зеркал разом. Общий дедлайн жёсткий: он покрывает
++ * и зависший DNS, и замедленное до байтов в секунду соединение.
++ * Свой HTTP-клиент нужен, чтобы запрос можно было пустить через локальный ciadpi.
++ */
++class RulesFetcher(
++    private val resolve: suspend (String) -> List<InetAddress>,
++    private val dialer: Dialer = Dialer.Direct,
++    private val deadlineMs: Long = 3_500,
++    private val tlsFactory: SSLSocketFactory = SSLSocketFactory.getDefault() as SSLSocketFactory,
++) {
++    class Download(val text: String, val rules: Rules)
++
++    /** Самая новая из исправных копий или null, если не ответило ни одно зеркало. */
++    suspend fun fetch(urls: List<String>): Download? = coroutineScope {
++        urls.map { async { one(URI(it)) } }.awaitAll()
++            .filterNotNull()
++            .maxByOrNull { it.rules.version }
++    }
++
++    private suspend fun one(url: URI): Download? {
++        val socket = Socket()
++        val result = CompletableDeferred<Download?>()
++        return try {
++            withTimeoutOrNull(deadlineMs) {
++                val ip = resolve(url.host).firstOrNull() ?: return@withTimeoutOrNull null
++                // Отдельный поток: блокирующее чтение корутиной не отменить
++                thread(isDaemon = true, name = "rules-fetch") {
++                    result.complete(
++                        try {
++                            val text = get(url, ip, socket)
++                            Download(text, RulesParser.parse(text))
++                        } catch (e: IOException) {
++                            null
++                        } catch (e: JSONException) {
++                            null
++                        } catch (e: IllegalArgumentException) {
++                            null
++                        }
++                    )
++                }
++                result.await()
++            }
++        } catch (e: IOException) {
++            null
++        } finally {
++            runCatching { socket.close() }
++        }
++    }
++
++    private fun get(url: URI, ip: InetAddress, socket: Socket): String {
++        val port = if (url.port > 0) url.port else 443
++        dialer.dial(InetSocketAddress(ip, port), deadlineMs.toInt(), socket)
++        tlsHandshake(tlsFactory, socket, url.host, port).use { tls ->
++            // HTTP/1.0: сервер не присылает chunked
++            tls.outputStream.write(
++                ("GET ${url.rawPath} HTTP/1.0\r\nHost: ${url.host}\r\n" +
++                    "User-Agent: Mozilla/5.0\r\nConnection: close\r\n\r\n").toByteArray()
++            )
++            val data = ByteArrayOutputStream()
++            val buffer = ByteArray(8192)
++            while (true) {
++                val n = tls.inputStream.read(buffer)
++                if (n < 0) break
++                data.write(buffer, 0, n)
++                if (data.size() > RulesParser.MAX_BYTES + 16_384) throw IOException("слишком большой ответ")
++            }
++            val reply = data.toString("UTF-8")
++            val split = reply.indexOf("\r\n\r\n")
++            val head = if (split < 0) "" else reply.substring(0, split)
++            if (head.substringBefore("\r\n").split(' ').getOrNull(1) != "200") {
++                throw IOException("HTTP")
++            }
++            // Оборванный ответ не должен сойти за целый: JSON это отсеет сам
++            return reply.substring(split + 4)
++        }
++    }
++}
+diff --git a/app/src/main/java/io/github/dovecoteescapee/byedpi/smart/core/Tuning.kt b/app/src/main/java/io/github/dovecoteescapee/byedpi/smart/core/Tuning.kt
+new file mode 100644
+index 0000000..53609d9
+--- /dev/null
++++ b/app/src/main/java/io/github/dovecoteescapee/byedpi/smart/core/Tuning.kt
+@@ -0,0 +1,81 @@
++package io.github.dovecoteescapee.byedpi.smart.core
++
++enum class Transport { WIFI, CELLULAR, OTHER }
++
++/** Параметры подбора для конкретного типа сети. Чистые данные: проверяются тестами на JVM. */
++data class Tuning(
++    val transport: Transport,
++    /** Сколько процессов ciadpi проверяется одновременно. */
++    val ports: List<Int>,
++    /** Нижняя и верхняя граница таймаута TCP и TLS. */
++    val handshakeMinMs: Int,
++    val handshakeMaxMs: Int,
++    val readTimeoutMs: Int,
++    /** Таймаут самой первой проверки (ya.ru). */
++    val controlTimeoutMs: Int,
++    /** Сколько сайтов проверяется разом через один процесс. */
++    val targetParallelism: Int,
++    /** Потолок скачиваемого с одной цели: бережём трафик. */
++    val maxBytes: Int,
++    val dnsTimeoutMs: Int,
++    /** Не доверять DNS оператора: порт 53 часто перехватывается. */
++    val encryptedDns: Boolean,
++    val enoughWinners: Int,
++    /** «Разбудить» радиомодуль пустым запросом до замеров. */
++    val warmUp: Boolean,
++) {
++    companion object {
++        val WIFI = Tuning(
++            Transport.WIFI, ports = listOf(1081, 1082, 1083, 1084),
++            handshakeMinMs = 1_800, handshakeMaxMs = 3_500, readTimeoutMs = 3_000,
++            controlTimeoutMs = 4_000, targetParallelism = 16, maxBytes = 65_536,
++            dnsTimeoutMs = 3_000, encryptedDns = false, enoughWinners = 3, warmUp = false,
++        )
++        val CELLULAR = Tuning(
++            Transport.CELLULAR, ports = listOf(1081, 1082),
++            handshakeMinMs = 3_200, handshakeMaxMs = 4_500, readTimeoutMs = 5_000,
++            controlTimeoutMs = 7_000, targetParallelism = 6, maxBytes = 32_768,
++            dnsTimeoutMs = 5_000, encryptedDns = true, enoughWinners = 2, warmUp = true,
++        )
++
++        fun of(transport: Transport): Tuning = when (transport) {
++            Transport.CELLULAR -> CELLULAR
++            Transport.WIFI -> WIFI
++            Transport.OTHER -> WIFI.copy(transport = Transport.OTHER)
++        }
++    }
++}
++
++/** Очередь перебора с учётом типа сети. */
++object StrategyOrder {
++    private fun rank(strategy: Strategy, transport: Transport): Int {
++        val tags = strategy.tags
++        return if (transport == Transport.CELLULAR) {
++            when {
++                "mobile" in tags -> 0
++                "universal" in tags || tags.isEmpty() -> 1
++                else -> 2
++            }
++        } else {
++            if ("wifi" in tags || "universal" in tags || tags.isEmpty()) 0 else 1
++        }
++    }
++
++    /**
++     * Сначала то, что уже работало у этого провайдера. Непроверенные идут по тегам сети
++     * и приоритету. В сотовой сети успехи из других сетей не учитываются: иначе
++     * удачные на Wi-Fi стратегии обгоняли бы мобильные.
++     */
++    fun sort(
++        strategies: List<Strategy>,
++        transport: Transport,
++        provider: Map<String, Record> = emptyMap(),
++        global: Map<String, Record> = emptyMap(),
++    ): List<Strategy> {
++        val tagged = strategies.sortedWith(
++            compareBy<Strategy> { rank(it, transport) }.thenByDescending { it.priority }
++        )
++        val elsewhere = if (transport == Transport.CELLULAR) emptyMap() else global
++        return Heuristics.order(tagged, provider, elsewhere)
++    }
 +}
 diff --git a/app/src/main/java/io/github/dovecoteescapee/byedpi/ui/Pulse.kt b/app/src/main/java/io/github/dovecoteescapee/byedpi/ui/Pulse.kt
 new file mode 100644
@@ -5212,7 +5837,7 @@ index 5640a33..338ad2c 100644
 +    <style name="ThemeOverlay.Refract.Black" parent="" />
  </resources>
 diff --git a/app/src/main/res/xml/main_settings.xml b/app/src/main/res/xml/main_settings.xml
-index e81fc6b..844236b 100644
+index e81fc6b..7787a09 100644
 --- a/app/src/main/res/xml/main_settings.xml
 +++ b/app/src/main/res/xml/main_settings.xml
 @@ -71,11 +71,23 @@
@@ -5221,7 +5846,7 @@ index e81fc6b..844236b 100644
              android:icon="@drawable/ic_github_36">
 +            <intent
 +                android:action="android.intent.action.VIEW"
-+                android:data="https://github.com/nyrehx/testingDPI" />
++                android:data="https://github.com/nyrehx/Refract" />
 +        </Preference>
 +
 +        <Preference android:title="@string/source_original">
