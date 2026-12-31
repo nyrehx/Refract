@@ -1781,10 +1781,10 @@ index 0000000..c860d29
 +}
 diff --git a/app/src/main/java/io/github/dovecoteescapee/byedpi/smart/StrategyRepository.kt b/app/src/main/java/io/github/dovecoteescapee/byedpi/smart/StrategyRepository.kt
 new file mode 100644
-index 0000000..031f56e
+index 0000000..a42845b
 --- /dev/null
 +++ b/app/src/main/java/io/github/dovecoteescapee/byedpi/smart/StrategyRepository.kt
-@@ -0,0 +1,103 @@
+@@ -0,0 +1,104 @@
 +package io.github.dovecoteescapee.byedpi.smart
 +
 +import android.content.Context
@@ -1835,13 +1835,14 @@ index 0000000..031f56e
 +     * [dialer] позволяет пустить запрос через уже подобранную стратегию.
 +     */
 +    suspend fun update(
-+        resolve: suspend (String) -> List<InetAddress> = ::systemResolve,
++        resolve: (suspend (String) -> List<InetAddress>)? = null,
 +        dialer: Dialer = Dialer.Direct,
 +        force: Boolean = false,
 +    ): Int? = withContext(Dispatchers.IO) {
 +        val now = System.currentTimeMillis()
 +        if (!force && now - prefs.getLong(CHECKED, 0) in 0 until PERIOD_MS) return@withContext null
-+        val download = RulesFetcher(resolve, dialer).fetch(MIRRORS) ?: return@withContext null
++        val lookup = resolve ?: { host: String -> systemResolve(host) }
++        val download = RulesFetcher(lookup, dialer).fetch(MIRRORS) ?: return@withContext null
 +        prefs.edit().putLong(CHECKED, now).apply()
 +        if (download.rules.version <= load().version) return@withContext null
 +        try {
