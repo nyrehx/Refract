@@ -1781,10 +1781,10 @@ index 0000000..c860d29
 +}
 diff --git a/app/src/main/java/io/github/dovecoteescapee/byedpi/smart/StrategyRepository.kt b/app/src/main/java/io/github/dovecoteescapee/byedpi/smart/StrategyRepository.kt
 new file mode 100644
-index 0000000..a42845b
+index 0000000..38745be
 --- /dev/null
 +++ b/app/src/main/java/io/github/dovecoteescapee/byedpi/smart/StrategyRepository.kt
-@@ -0,0 +1,104 @@
+@@ -0,0 +1,105 @@
 +package io.github.dovecoteescapee.byedpi.smart
 +
 +import android.content.Context
@@ -1841,7 +1841,8 @@ index 0000000..a42845b
 +    ): Int? = withContext(Dispatchers.IO) {
 +        val now = System.currentTimeMillis()
 +        if (!force && now - prefs.getLong(CHECKED, 0) in 0 until PERIOD_MS) return@withContext null
-+        val lookup = resolve ?: { host: String -> systemResolve(host) }
++        val lookup: suspend (String) -> List<InetAddress> =
++            resolve ?: { host -> systemResolve(host) }
 +        val download = RulesFetcher(lookup, dialer).fetch(MIRRORS) ?: return@withContext null
 +        prefs.edit().putLong(CHECKED, now).apply()
 +        if (download.rules.version <= load().version) return@withContext null
