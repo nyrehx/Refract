@@ -408,10 +408,10 @@ index dee3304..0232eca 100644
 +    PREFIX "lib" SUFFIX ".so"
 +    RUNTIME_OUTPUT_DIRECTORY ${CMAKE_LIBRARY_OUTPUT_DIRECTORY})
 diff --git a/app/src/main/java/io/github/dovecoteescapee/byedpi/activities/MainActivity.kt b/app/src/main/java/io/github/dovecoteescapee/byedpi/activities/MainActivity.kt
-index 45584a6..96d357c 100644
+index 45584a6..cf62e5f 100644
 --- a/app/src/main/java/io/github/dovecoteescapee/byedpi/activities/MainActivity.kt
 +++ b/app/src/main/java/io/github/dovecoteescapee/byedpi/activities/MainActivity.kt
-@@ -7,22 +7,36 @@ import android.content.Context
+@@ -7,22 +7,37 @@ import android.content.Context
  import android.content.Intent
  import android.content.IntentFilter
  import android.content.pm.PackageManager
@@ -436,6 +436,7 @@ index 45584a6..96d357c 100644
 +import com.google.android.material.bottomsheet.BottomSheetDialog
 +import com.google.android.material.color.DynamicColors
 +import com.google.android.material.color.MaterialColors
++import io.github.dovecoteescapee.byedpi.BuildConfig
  import io.github.dovecoteescapee.byedpi.R
 +import io.github.dovecoteescapee.byedpi.databinding.SheetMenuBinding
 +import io.github.dovecoteescapee.byedpi.privacy.PrivacyMaskHelper
@@ -450,7 +451,7 @@ index 45584a6..96d357c 100644
  import io.github.dovecoteescapee.byedpi.services.appStatus
  import io.github.dovecoteescapee.byedpi.utility.*
  import kotlinx.coroutines.Dispatchers
-@@ -31,6 +45,10 @@ import java.io.IOException
+@@ -31,6 +46,10 @@ import java.io.IOException
  
  class MainActivity : AppCompatActivity() {
      private lateinit var binding: ActivityMainBinding
@@ -461,7 +462,21 @@ index 45584a6..96d357c 100644
  
      companion object {
          private val TAG: String = MainActivity::class.java.simpleName
-@@ -123,8 +141,16 @@ class MainActivity : AppCompatActivity() {
+@@ -60,7 +79,12 @@ class MainActivity : AppCompatActivity() {
+     private val logsRegister =
+         registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
+             lifecycleScope.launch(Dispatchers.IO) {
+-                val logs = collectLogs()
++                // Ход подбора хранится только в памяти и в logcat не попадает
++                val logs = collectLogs()?.let { system ->
++                    "Refract ${BuildConfig.VERSION_NAME}, Android ${Build.VERSION.RELEASE}\n" +
++                        "== Подбор ==\n" + SmartState.state.value.log.joinToString("\n") +
++                        "\n== Система ==\n" + system
++                }
+ 
+                 if (logs == null) {
+                     Toast.makeText(
+@@ -123,8 +147,16 @@ class MainActivity : AppCompatActivity() {
      override fun onCreate(savedInstanceState: Bundle?) {
          super.onCreate(savedInstanceState)
  
@@ -478,7 +493,7 @@ index 45584a6..96d357c 100644
  
          val intentFilter = IntentFilter().apply {
              addAction(STARTED_BROADCAST)
-@@ -139,72 +165,133 @@ class MainActivity : AppCompatActivity() {
+@@ -139,72 +171,133 @@ class MainActivity : AppCompatActivity() {
              registerReceiver(receiver, intentFilter)
          }
  
@@ -654,7 +669,7 @@ index 45584a6..96d357c 100644
      }
  
      private fun start() {
-@@ -226,46 +313,54 @@ class MainActivity : AppCompatActivity() {
+@@ -226,46 +319,54 @@ class MainActivity : AppCompatActivity() {
          ServiceManager.stop(this)
      }
  
@@ -1344,10 +1359,10 @@ index 0000000..05c858d
 +}
 diff --git a/app/src/main/java/io/github/dovecoteescapee/byedpi/smart/SmartConnector.kt b/app/src/main/java/io/github/dovecoteescapee/byedpi/smart/SmartConnector.kt
 new file mode 100644
-index 0000000..5c1f077
+index 0000000..65e2b5d
 --- /dev/null
 +++ b/app/src/main/java/io/github/dovecoteescapee/byedpi/smart/SmartConnector.kt
-@@ -0,0 +1,214 @@
+@@ -0,0 +1,219 @@
 +package io.github.dovecoteescapee.byedpi.smart
 +
 +import android.content.Context
@@ -1428,7 +1443,9 @@ index 0000000..5c1f077
 +            prober(dns, tuning, current).findBest(list) { event ->
 +                when (event) {
 +                    is ProbeEvent.Baseline -> SmartState.log(
-+                        "Напрямую: ${event.results.count { it.ok }}/${event.results.size}"
++                        "Напрямую: ${event.results.count { it.ok }}/${event.results.size}. " +
++                            event.results.filterNot { it.ok }
++                                .joinToString { "${it.target.host}=${it.failure}" }
 +                    )
 +                    is ProbeEvent.Tested -> {
 +                        val s = event.score
@@ -1437,7 +1454,10 @@ index 0000000..5c1f077
 +                        SmartState.log(
 +                            "${s.strategy.id}: YouTube ${(s.priorityRate * 100).toInt()}%, " +
 +                                "всего ${(s.successRate * 100).toInt()}%" +
-+                                if (s.successRate > 0) ", ${s.medianTtfbMs} мс" else ""
++                                if (s.successRate > 0) ", ${s.medianTtfbMs} мс"
++                                else s.results.mapNotNull { it.failure }.filter { it != Failure.SKIPPED }
++                                    .groupingBy { it }.eachCount().maxByOrNull { it.value }
++                                    ?.let { " (${it.key})" }.orEmpty()
 +                        )
 +                    }
 +                    is ProbeEvent.Verifying ->
@@ -1643,7 +1663,7 @@ index 0000000..f62ffe4
 +}
 diff --git a/app/src/main/java/io/github/dovecoteescapee/byedpi/smart/SmartState.kt b/app/src/main/java/io/github/dovecoteescapee/byedpi/smart/SmartState.kt
 new file mode 100644
-index 0000000..93434e7
+index 0000000..7adb20b
 --- /dev/null
 +++ b/app/src/main/java/io/github/dovecoteescapee/byedpi/smart/SmartState.kt
 @@ -0,0 +1,47 @@
@@ -1692,7 +1712,7 @@ index 0000000..93434e7
 +
 +    fun progress(done: Int, total: Int) = mutable.update { it.copy(done = done, total = total) }
 +
-+    fun log(line: String) = mutable.update { it.copy(log = (it.log + line).takeLast(200)) }
++    fun log(line: String) = mutable.update { it.copy(log = (it.log + line).takeLast(1000)) }
 +}
 diff --git a/app/src/main/java/io/github/dovecoteescapee/byedpi/smart/Stores.kt b/app/src/main/java/io/github/dovecoteescapee/byedpi/smart/Stores.kt
 new file mode 100644
